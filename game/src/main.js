@@ -7,7 +7,7 @@ import { seedFromQuery, clamp } from './random.js';
 import { MISSIONS, missionById } from './missions.js';
 import { buildWorld } from './world.js';
 import { newAircraft, stepAircraft, groundContact } from './aircraft.js';
-import { makeInput } from './input.js';
+import { makeInput, drawTouch } from './input.js';
 import { makeAudio } from './audio.js';
 import { drawScene } from './render.js';
 import { drawHud } from './hud.js';
@@ -218,7 +218,34 @@ function stepTitle(dt) {
   if (plane.z > COURSE.length - 3200) startSortie(state.mission, { demo: true });
 }
 
+function handleTaps() {
+  for (const p of input.takeTaps()) {
+    if (state.mode === 'title') {
+      // Mission cards: w 356, gap 26, y 196..392 (see screens.js).
+      let picked = false;
+      MISSIONS.forEach((mission, i) => {
+        const x = VIEW.width / 2 + (i - 1) * 382 - 178;
+        if (p.x >= x && p.x <= x + 356 && p.y >= 196 && p.y <= 392) {
+          state.selected = i; picked = true;
+        }
+      });
+      if (!picked && p.y >= 588 && p.y <= 672 && Math.abs(p.x - VIEW.width / 2) <= 190) {
+        audio.unlock();
+        startSortie(MISSIONS[state.selected]);
+      }
+    } else if (state.mode === 'paused') {
+      state.mode = 'flying';
+    } else if (state.mode === 'results') {
+      if (p.y >= 612 && p.y <= 688 && p.x < VIEW.width / 2) startSortie(state.mission);
+      else if (p.y >= 612 && p.y <= 688) {
+        state.mode = 'title'; startSortie(MISSIONS[state.selected], { demo: true });
+      }
+    }
+  }
+}
+
 function handleKeys() {
+  handleTaps();
   if (input.takePress('m')) say(audio.toggleMute() ? 'Sound off' : 'Sound on', 1.2);
   if (state.mode === 'title') {
     if (input.takePress('arrowleft', 'a')) state.selected = (state.selected + MISSIONS.length - 1) % MISSIONS.length;
@@ -279,6 +306,8 @@ function poseShotScene() {
     state.result = { landed: true, headline: 'SMOOTH ARRIVAL', touchdownText: '210 fpm sink', smooth: true };
     state.mode = 'results';
   }
+  const heading = Number(new URLSearchParams(location.search).get('heading'));
+  if (Number.isFinite(heading) && heading) plane.heading = heading;
   return true;
 }
 
@@ -292,6 +321,7 @@ function frame(now) {
   last = now;
   state.time += dt;
   state.flash = Math.max(0, state.flash - dt * 2.4);
+  input.setMode(state.mode);
   handleKeys();
   if (!posed) {
     if (state.mode === 'title') stepTitle(dt);
@@ -307,6 +337,7 @@ function frame(now) {
   if (state.mode === 'title') drawTitle(ctx, { selected: state.selected, best });
   if (state.mode === 'paused') drawPause(ctx);
   if (state.mode === 'results') drawResults(ctx, state);
+  if (!posed) drawTouch(ctx, input, state.mode);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);

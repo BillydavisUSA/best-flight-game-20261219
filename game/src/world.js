@@ -25,7 +25,24 @@ export function buildWorld(seed, mission) {
     const nearRing = rings.some((r) => Math.abs(r.z - z) < 240);
     if (nearRing) continue;
     if (rng.next() < 0.55) {
-      obstacles.push({ kind: 'tower', z, x: rng.range(-1900, 1900),
+      // Towers stand on dry ground: if the seeded spot falls in the
+      // river or on its banks, shift it clear of the channel (same
+      // centreline formula as render.js riverX) instead of planting
+      // the mast in the water.
+      let towerX = rng.range(-1900, 1900);
+      const meander = Math.sin(z / 3900 + 0.6) * 1420
+        + Math.sin(z / 1490 + 2.1) * 560 + Math.sin(z / 640 + 4.0) * 185
+        + Math.sin(z / 290 + 1.0) * 42 - 260;
+      const easeT = clamp((z - 11800) / 2400, 0, 1);
+      const ease = easeT * easeT * (3 - 2 * easeT);
+      const riverAt = meander * (1 - ease)
+        + (-2080 + Math.sin(z / 2600) * 160 + Math.sin(z / 940) * 45) * ease;
+      if (Math.abs(towerX - riverAt) < 420) {
+        towerX = riverAt + (towerX >= riverAt ? 460 : -460);
+        towerX = clamp(towerX, -2100, 2100);
+        if (Math.abs(towerX - riverAt) < 420) towerX = riverAt - 460;
+      }
+      obstacles.push({ kind: 'tower', z, x: towerX,
         height: rng.range(620, 1180), radius: 90, counted: false });
     } else {
       obstacles.push({ kind: 'balloon', z, x: rng.range(-1600, 1600),
