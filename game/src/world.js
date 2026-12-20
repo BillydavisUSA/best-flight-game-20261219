@@ -5,6 +5,7 @@
 
 import { COURSE } from './config.js';
 import { makeRandom, clamp } from './random.js';
+import { regionById } from './catalog.js';
 
 export function buildWorld(seed, mission) {
   const rng = makeRandom(seed);
@@ -65,9 +66,40 @@ export function buildWorld(seed, mission) {
     }
   }
 
+  // Operations layer from the catalog: a shorter, offset alternate
+  // strip (the divert decision needs somewhere real to go), seeded
+  // storm cells for the weather radar, and fire points on smoke
+  // sorties for the atmosphere overlay.
+  const region = regionById(mission.region);
+  const wxCells = [];
+  const cellCount = mission.lightning > 0 ? 5 : mission.rain > 0 ? 3 : 0;
+  for (let i = 0; i < cellCount; i++) {
+    wxCells.push({
+      z: rng.range(2600, COURSE.length - 1800),
+      x: rng.range(-2100, 2100),
+      radiusM: rng.range(900, 1700),
+      intensity: rng.range(0.45, 1),
+    });
+  }
+  const firePoints = [];
+  if (mission.weather === 'smoke' || mission.type === 'fire') {
+    for (let i = 0; i < 7; i++) {
+      firePoints.push({
+        z: rng.range(2200, COURSE.length - 2400),
+        x: (i % 2 ? 1 : -1) * rng.range(1500, 2500),
+        scale: rng.range(0.7, 1.5), seed: rng.int(1, 9999),
+      });
+    }
+  }
+
   return {
-    seed, rings, obstacles, clouds, peaks,
-    runway: { z: COURSE.length, x: 0, length: 2400, width: 300, heading: 90 },
+    seed, rings, obstacles, clouds, peaks, wxCells, firePoints,
+    region,
+    runway: { z: COURSE.length, x: 0, length: 2400, width: 300, heading: 90, name: region.primary },
+    alternate: {
+      z: region.alternateZ, x: region.alternateX,
+      length: 1500, width: 220, heading: 90, name: region.alternate,
+    },
     birds: makeBirdFlocks(rng),
   };
 }
