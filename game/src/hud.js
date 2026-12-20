@@ -8,7 +8,7 @@ export const MENU={map:[{x:88,y:238,w:540,h:150},{x:652,y:238,w:540,h:150}],
           {x:652,y:494,w:266,h:62},{x:932,y:494,w:260,h:62}],
  start:{x:440,y:580,w:400,h:62}};
 export const MAPS=[{name:'GLACIER CANYON',tag:'MAP 01  •  GATE RUN',desc:'Thread 12 gates down the glacier canyon. Hit 8+ and cross the finish arch.'},
- {name:'STORM ARCHIPELAGO',tag:'MAP 02  •  FREE FLIGHT',desc:'Open islands and sea. No gates, no timer — turn anywhere, thread the rock arch.'}];
+ {name:'STORM ARCHIPELAGO',tag:'MAP 02  •  FREE FLIGHT',desc:'Open islands and sea. No gates, no timer — land on the airport runway (G = gear), take off again.'}];
 export const PERIODS=['DAY','NIGHT'];
 export const WEATHERS=['CLEAR','RAIN','BLIZZARD','RANDOM'];
 const F=(w,s)=>`${w} ${s}px Inter,system-ui,sans-serif`;
@@ -88,7 +88,7 @@ export function drawHUD(c,st,W=1280,H=720){
  bar(c,52,H-48,'HULL',st.hull,teal);
  // gates progress (map 1) / free-flight strip (map 2)
  if(st.map===1){panel(c,cx-190,H-52,380,42);c.textAlign='center';c.font=F(700,15);c.fillStyle=white;
-  c.fillText('FREE FLIGHT  •  B = RETURN TO BAY  •  P = MENU',cx,H-32);
+  c.fillText('G = GEAR  •  SPACE = BRAKE  •  B = BAY  •  P = MENU',cx,H-32);
   c.font=F(600,12);c.fillStyle=teal;c.fillText(st.envLabel||'',cx,H-14);}
  else{panel(c,cx-190,H-52,380,42);
  c.textAlign='center';c.font=F(700,15);c.fillStyle=white;
@@ -102,6 +102,23 @@ export function drawHUD(c,st,W=1280,H=720){
  c.font=F(700,15);c.fillStyle=white;c.textAlign='center';
  c.fillText(st.gforce.toFixed(1)+' G',st.touch?W-372:W-252,H-172);
  minimap(c,st.touch?W-228:W-108,H-108,74,st);
+ // landing guidance (map 2): approach banner, gear state, rollout
+ if(st.map===1&&st.mode==='fly'){
+  panel(c,864,160,232,48);c.textAlign='center';c.font=F(800,17);
+  c.fillStyle=st.grounded?teal:(st.gear>=.95?teal:st.gear>0?'#ffd27a':white);
+  c.fillText(st.grounded?'● ON GROUND':st.gear>=.95?'GEAR DOWN ✓':st.gear>0?'GEAR MOVING…':'GEAR UP — G',980,190);
+  if(st.grounded){panel(c,cx-300,108,600,36);c.font=F(800,17);c.fillStyle=white;
+   c.fillText('ROLLOUT '+Math.round(st.speed)+' M/S  •  SPACE / S = BRAKE  •  A/D STEER',cx,132);}
+  else if(st.approach&&st.approach.onFinal){const a=st.approach;
+   panel(c,cx-330,108,660,36);c.font=F(800,16);
+   const glide=Math.abs(a.glideDev)<14?'ON GLIDE':a.glideDev>0?'▼ TOO HIGH '+Math.round(a.glideDev)+' M':'▲ TOO LOW '+Math.round(-a.glideDev)+' M';
+   const centre=Math.abs(a.v)<16?'CENTRED':a.v>0?'◀ CENTRELINE '+Math.round(a.v)+' M':'CENTRELINE '+Math.round(-a.v)+' M ▶';
+   c.fillStyle=st.gear>=.95?teal:'#ff5a4a';
+   c.fillText('LANDING  '+(a.distToThr>0?Math.round(a.distToThr)+' M TO THRESHOLD':'OVER RUNWAY')+
+    '  •  '+glide+'  •  '+centre+(st.gear>=.95?'':'  •  ⚠ GEAR UP — PRESS G'),cx,132);}
+  else if(st.approach){panel(c,cx-260,108,520,36);c.font=F(800,16);c.fillStyle='#ffd27a';
+   c.fillText('AIRPORT NEARBY — LINE UP WITH THE RUNWAY TO LAND',cx,132);}
+ }
  // warnings / messages
  if(st.msg&&st.msgT>0){c.font=F(800,26);c.fillStyle=st.msgCol||orange;
   c.globalAlpha=clamp(st.msgT,0,1);c.fillText(st.msg,cx,168);c.globalAlpha=1;}

@@ -412,6 +412,16 @@ export function buildJet(gl){
               scalec(FLAME[i][2],FLAME[i][3]*band));
   }
  }
- const tris=(g.p.length+glow.p.length+flame.p.length)/9;
- return{body:g.build(gl),glow:glow.build(gl),flame:flame.build(gl),tris};
+ // landing gear (drawn only when deployed): nose + twin main legs,
+ // wheel bottoms at y=-5 so the jet rests with its origin 5 m over deck
+ const gear=new Geo();
+ const leg=(x,z,r,w)=>{gear.strut([x,-1.1,z],[x,-5+r,z],.34,METAL,6);
+  gear.strut([x,-1.4,z-1.6],[x,-4.4+r,z],.18,METALD,5);       // drag brace
+  gear.box(x,-1.15,z,w*2.4,.28,3.4,W2);                        // gear door
+  gear.sphere(x,-5+r,z,w,r,r,hex('#14161a'),10,7);             // tyre
+  gear.sphere(x,-5+r,z,w+.12,r*.45,r*.45,METAL,8,5);};         // hub
+ leg(0,-11.5,.85,.55);leg(-2.7,4.2,1.05,.7);leg(2.7,4.2,1.05,.7);
+ const tris=(g.p.length+glow.p.length+flame.p.length+gear.p.length)/9;
+ return{body:g.build(gl),glow:glow.build(gl),flame:flame.build(gl),
+  gear:gear.build(gl),tris};
 }

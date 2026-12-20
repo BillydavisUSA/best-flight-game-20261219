@@ -67,6 +67,16 @@ export function islandH(x,s){
  return h;
 }
 export function archSurfaceH(x,s){return Math.max(islandH(x,s),SEA_Y);}
+// Landing strip (airport island): 960 x 68 m, deck 31.5. Local coords
+// u along the strip (+u heading ~054deg), v across it. Both directions
+// are landable; thresholds at u=+-480.
+export const RUNWAY={x:1250,s:-900,rot:-.62,deckY:31.5,halfLen:480,halfWid:34,
+ heading:Math.atan2(Math.cos(-.62),-Math.sin(-.62))};
+export function runwayLocal(x,s){const ca=Math.cos(RUNWAY.rot),sa=Math.sin(RUNWAY.rot);
+ const dx=x-RUNWAY.x,ds=s-RUNWAY.s;
+ return{u:dx*ca-ds*sa,v:dx*sa+ds*ca};}
+export function runwayPoint(u,v){const ca=Math.cos(RUNWAY.rot),sa=Math.sin(RUNWAY.rot);
+ return{x:RUNWAY.x+u*ca+v*sa,s:RUNWAY.s-u*sa+v*ca};}
 export function nearestShore(x,s){ // approx distance to island centres minus radius
  let best=1e9;for(const c of ISLANDS)
   best=Math.min(best,Math.hypot(x-c.x,s-c.s)-Math.min(c.rx,c.rs));
@@ -212,6 +222,12 @@ function archPropsGeo(){
   for(const v of[-30,30])quad2(-480,v-1.6,480,v+1.6,deckY+.3,hex('#e8c85a'));
   for(let u=-480;u<=480;u+=96)for(const v of[-40,40]){
    const p=P(u,v,deckY+2.2);lamps.sphere(p[0],p[1],p[2],2,2,2,ARCHC.lamp,7,5);}
+  for(const e of[-1,1]){ // threshold piano keys + touchdown-zone bars
+   for(let v=-27;v<=27;v+=9)quad2(e*478-16,v-2.4,e*478+16,v+2.4,deckY+.32,ARCHC.white);
+   for(const du of[120,190,260])for(const v of[-13,13])
+    quad2(e*(480-du)-26,v-3,e*(480-du)+26,v+3,deckY+.32,ARCHC.white);
+   for(let k=0;k<4;k++){const pp=P(e*430,-46-k*7,deckY+2.4); // PAPI row
+    lamps.sphere(pp[0],pp[1],pp[2],1.7,1.7,1.7,k<2?hex('#ffffff'):hex('#ff4030'),7,5);}}
   for(const u of[-520,520])for(let v=-24;v<=24;v+=12){ // threshold greens
    const p=P(u,v,deckY+2);lamps.sphere(p[0],p[1],p[2],2.2,2.2,2.2,hex('#3fe08a'),7,5);}
   const hp=P(-260,95,deckY);

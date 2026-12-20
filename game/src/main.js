@@ -3,7 +3,7 @@ import{Renderer,M,clamp,lerp,hex,Geo}from'./gl.js';
 import{buildWorld,terrainH,riverX,GATES,BRIDGES,SUPPLY,FINISH_S,COURSE,ENVS,surfaceH,WORLD_COLLIDERS,FIRE_STATION,HELIPAD}from'./world.js';
 import{buildJet}from'./jet.js';
 import{drawHUD,MISSIONS,MENU,MAPS,PERIODS,WEATHERS}from'./hud.js';
-import{buildArchipelago,islandH,archSurfaceH,nearestShore,SEA_Y,ARCH_COLLIDERS}from'./archipelago.js';
+import{buildArchipelago,islandH,archSurfaceH,nearestShore,SEA_Y,ARCH_COLLIDERS,RUNWAY,runwayLocal,runwayPoint}from'./archipelago.js';
 
 const glc=document.getElementById('gl'),hud=document.getElementById('hud');
 let R,world,arch,jet,rainMesh,snowMesh,splashMesh;
@@ -51,7 +51,8 @@ const st={mode:'title',sel:0,mission:MISSIONS[0],best:bestStore,map:0,period:0,w
  fuel:.92,hull:1,gate:0,hits:0,misses:0,centres:0,results:[],chain:0,chainCentre:0,bestChain:0,
  score:0,time:0,vs:0,agl:160,gforce:1,msg:'',msgT:0,msgCol:'#ff9a2a',cam:0,finished:false,
  grade:'—',gradeCol:'#ffd27a',reason:'',windNow:0,rainAngle:0,stall:false,supply:[],ceilingT:0,
- joy:{bx:150,by:540,dx:0,dy:0,on:false},headingRel:0,mouse:{on:false,dx:0,dy:0}};
+ joy:{bx:150,by:540,dx:0,dy:0,on:false},headingRel:0,mouse:{on:false,dx:0,dy:0},
+ gear:0,gearTarget:0,grounded:false,braking:false,approach:null,touchdown:'',landings:0};
 let shake=0,invuln=0;
 const keys={};
 // environment = period (day/night) x weather (clear/rain/blizzard)
@@ -84,6 +85,8 @@ addEventListener('keydown',e=>{if(e.repeat){if(['KeyP','KeyC','KeyM','KeyR','Esc
  else if(st.mode==='crash'){if(e.code==='KeyR')launch(false,!e.shiftKey);if(e.code==='Escape')toMenu();}
  else if(st.mode==='fly'){if(e.code==='KeyP'||e.code==='Escape')pauseGame();
   if(e.code==='KeyB'&&st.map===1)returnToBay();
+  if(e.code==='KeyG'&&st.map===1&&!st.grounded){st.gearTarget=st.gearTarget?0:1;
+   say(st.gearTarget?'GEAR DOWN':'GEAR UP','#5fe3d0');beep(520,.15,'sine',.09);}
   if(e.code==='KeyC')st.cam=(st.cam+1)%3;if(e.code==='KeyR')launch(false);}
  else if(st.mode==='pause'){if(e.code==='KeyP'||e.code==='Enter')st.mode='fly';
   if(e.code==='KeyR')launch(false);if(e.code==='Escape')toMenu();}
@@ -104,7 +107,7 @@ const BTN={pause:{x:1188,y:96,w:64,h:56},cam:{x:1112,y:96,w:64,h:56},
  again:{x:340,y:596,w:280,h:64},menu:{x:660,y:596,w:280,h:64},
  revive:{x:175,y:512,w:280,h:58},restartFull:{x:500,y:512,w:280,h:58},crashMenu:{x:825,y:512,w:280,h:58},
  resume:{x:440,y:392,w:400,h:56},restart:{x:440,y:460,w:400,h:56},quit:{x:440,y:528,w:400,h:56},
- ret:{x:864,y:96,w:232,h:56}};
+ ret:{x:864,y:96,w:232,h:56},gear:{x:864,y:160,w:232,h:48}};
 function pointerPos(e,t){const r=hud.getBoundingClientRect();
  return{x:(t.clientX-r.left)/r.width*1280,y:(t.clientY-r.top)/r.height*720};}
 function press(x,y,id,isTouch){
@@ -129,6 +132,8 @@ function press(x,y,id,isTouch){
   if(inRect(x,y,BTN.pause)){pauseGame();return}
   if(inRect(x,y,BTN.cam)){st.cam=(st.cam+1)%3;return}
   if(st.map===1&&inRect(x,y,BTN.ret)){returnToBay();return}
+  if(st.map===1&&inRect(x,y,BTN.gear)){if(!st.grounded){st.gearTarget=st.gearTarget?0:1;
+   say(st.gearTarget?'GEAR DOWN':'GEAR UP','#5fe3d0');}return}
   if(isTouch&&x<460){st.joy.bx=x;st.joy.by=y;st.joy.on=true;st.joy.id=id;st.joy.dx=st.joy.dy=0;}
   else if(!isTouch){st.mouse.on=true;st.mouse.bx=x;st.mouse.by=y;st.mouse.dx=st.mouse.dy=0;}
  }}
@@ -178,7 +183,7 @@ function launch(fromMenu=true,keepFire=false){
   speed:st.map?100:88,throttle:.66,effThrottle:.66,fuel:.92,hull:1,gate:0,hits:0,misses:0,
   centres:0,results:[],chain:0,chainCentre:0,bestChain:0,score:0,time:0,flown:0,finished:false,
   reason:'',vs:0,gforce:1,stall:false,ceilingT:0,cam:0,supply:SUPPLY.map(()=>false),
-  crashT:0,msg:keepFire?'REVIVED — FIRE CREW STILL WORKING THE CRASH SITE':MAPS[st.map].name+' • '+st.envLabel,msgT:2.4,msgCol:'#5fe3d0'});
+  crashT:0,gear:0,gearTarget:0,grounded:false,braking:false,approach:null,touchdown:'',msg:keepFire?'REVIVED — FIRE CREW STILL WORKING THE CRASH SITE':MAPS[st.map].name+' • '+st.envLabel,msgT:2.4,msgCol:'#5fe3d0'});
  st.agl=st.y-(st.map?archSurfaceH(st.x,st.s):surfaceH(st.x,st.s));
  shake=0;invuln=0;initAudio();beep(880,.18,'sine',.12);}
 function say(m,col='#ff9a2a'){st.msg=m;st.msgT=1.8;st.msgCol=col}
@@ -248,6 +253,88 @@ function hitColliders(){
   else if(Math.abs(dx)<c.r&&Math.abs(ds)<c.r&&st.y<c.top)return impact(c.label);}
  return false;}
 
+// ---- landing system (map 2 airport runway; map 1 has no runway) ----
+// Gentle, aligned, gear-down touchdown on the strip = safe rollout.
+// Anything else touching the ground anywhere still explodes on contact.
+const GEAR_Y=RUNWAY.deckY+5; // jet origin height resting on its wheels
+const angDiff=a=>Math.atan2(Math.sin(a),Math.cos(a));
+function approachInfo(){
+ if(st.map!==1||st.grounded)return null;
+ const{u,v}=runwayLocal(st.x,st.s);
+ // pick the runway direction the jet is roughly heading along
+ const dPlus=Math.abs(angDiff(st.heading-RUNWAY.heading));
+ const dir=dPlus<=Math.PI/2?1:-1;
+ const align=Math.abs(angDiff(st.heading-(dir>0?RUNWAY.heading:RUNWAY.heading+Math.PI)));
+ const along=dir*u;                    // >-480 once past the threshold
+ const distToThr=-RUNWAY.halfLen-along; // metres before the threshold
+ const centreDist=Math.hypot(u,v);
+ if(centreDist>3600||st.y>460||align>1.05)return null;
+ // 4-degree glide to a touchdown point 180 m past the threshold
+ const glideY=GEAR_Y+Math.max(0,distToThr+180)*.07;
+ return{dir,u,v,align,distToThr,glideDev:st.y-glideY,
+  onFinal:align<.35&&Math.abs(v)<260&&distToThr>-RUNWAY.halfLen*2};
+}
+function tryTouchdown(prev){
+ // returns true if the contact was handled (landed or crashed)
+ const{u,v}=runwayLocal(st.x,st.s);
+ if(Math.abs(u)>RUNWAY.halfLen||Math.abs(v)>RUNWAY.halfWid)return false;
+ const dir=Math.abs(angDiff(st.heading-RUNWAY.heading))<=Math.PI/2?1:-1;
+ const align=Math.abs(angDiff(st.heading-(dir>0?RUNWAY.heading:RUNWAY.heading+Math.PI)));
+ const sink=-st.vs;
+ if(st.gear<.95)return impact('GEAR-UP LANDING!');
+ if(align>.24)return impact('NOT ALIGNED WITH RUNWAY!');
+ if(Math.abs(st.roll)>.30)return impact('WING DOWN ON TOUCHDOWN!');
+ if(st.pitch<-.10)return impact('NOSE-FIRST IMPACT!');
+ if(sink>12)return impact('HARD IMPACT — SINK '+sink.toFixed(0)+' M/S!');
+ if(st.speed>118)return impact('TOO FAST — '+Math.round(st.speed)+' M/S!');
+ // safe touchdown: flare absorbed, wheels on, rollout begins
+ st.grounded=true;st.y=GEAR_Y;st.vs=0;st.roll=0;
+ st.pitch=Math.min(st.pitch,.06);st.landings++;
+ st.touchdown=sink<3.5&&Math.abs(v)<10?'BUTTER-SMOOTH TOUCHDOWN'
+  :sink<7?'SMOOTH TOUCHDOWN':'FIRM TOUCHDOWN';
+ if(sink>=9){st.hull=Math.max(.25,st.hull-.3);st.touchdown='HARD LANDING — GEAR STRAINED';}
+ shake=Math.max(shake,.25+sink*.05);
+ say(st.touchdown,'#5fe3d0');
+ beep(392,.3,'triangle',.13);setTimeout(()=>beep(587,.35,'triangle',.11),140);
+ return true;
+}
+function groundStep(dt,rollIn,pitchIn){
+ // rollout / taxi / takeoff roll on the airport plateau
+ st.braking=!!keys.Space||pitchIn<-.5;
+ for(const t of touches.values())if(inRect(t.x,t.y,BTN.thrDn))st.braking=true;
+ st.effThrottle=st.fuel>0?st.throttle:0;
+ const thrust=st.effThrottle*30;
+ const drag=st.speed*.055+(st.speed>1?1.2:0);
+ const brake=st.braking?15:0;
+ st.speed=Math.max(0,st.speed+(thrust-drag-brake)*dt);
+ if(st.speed<.4&&st.throttle<.08)st.speed=0;
+ // nosewheel steering, stronger with speed, dead when stopped
+ st.heading+=clamp(rollIn,-1,1)*dt*.38*clamp(st.speed/45,0,1);
+ st.heading=Math.atan2(Math.sin(st.heading),Math.cos(st.heading));
+ st.s+=Math.cos(st.heading)*st.speed*dt;
+ st.x+=Math.sin(st.heading)*st.speed*dt;
+ st.flown+=st.speed*dt;st.y=GEAR_Y;st.vs=0;st.agl=5;st.gforce=1;
+ st.roll=lerp(st.roll,0,1-Math.exp(-dt*6));
+ const{u,v}=runwayLocal(st.x,st.s);
+ const onStrip=Math.abs(u)<=RUNWAY.halfLen&&Math.abs(v)<=RUNWAY.halfWid;
+ const onPlateau=Math.abs(u)<=545&&Math.abs(v)<=135;
+ // rotate: pull up at flying speed while still on the strip
+ if(onStrip&&st.speed>=66&&pitchIn>.3){
+  st.grounded=false;st.pitch=.14;st.y=GEAR_Y+2;
+  say('AIRBORNE — G = GEAR UP','#5fe3d0');beep(740,.25,'sine',.12);return;}
+ if(!onPlateau){ // ran off the plateau edge
+  if(st.speed>14){impact('RAN OFF THE AIRFIELD!');return;}
+  st.speed=0; // slow taxi: stopped at the edge, turn back
+  const back=runwayPoint(clamp(u,-540,540),clamp(v,-130,130));
+  st.x=back.x;st.s=back.s;say('EDGE OF AIRFIELD — TURN BACK','#ff9a2a');return;}
+ if(onStrip&&st.speed>=66&&pitchIn<=.3){
+  const remain=RUNWAY.halfLen-Math.abs(u);
+  if(remain<260)say('ROTATE — PULL UP!','#ffd27a');}
+ else if(st.speed===0&&st.msgT<=0)
+  say('STOPPED — THROTTLE UP, PULL UP AT 66 M/S TO TAKE OFF','#5fe3d0');
+ st.pitch=lerp(st.pitch,st.speed>55?.045:.015,1-Math.exp(-dt*4));
+}
+
 function step(dt){
  if(st.mode==='crash'){st.crashT+=dt;shake=Math.max(0,shake-dt*2);
   activeForest().update(dt);updateHeli(dt);
@@ -273,6 +360,13 @@ function step(dt){
  for(const t of touches.values()){
   if(inRect(t.x,t.y,BTN.thrUp))st.throttle=clamp(st.throttle+dt*.6,0,1);
   if(inRect(t.x,t.y,BTN.thrDn))st.throttle=clamp(st.throttle-dt*.6,0,1);}
+ // landing gear transit (~1.4 s) and approach guidance
+ st.gear=clamp(st.gear+Math.sign(st.gearTarget-st.gear)*dt/1.4,0,1);
+ st.approach=approachInfo();
+ if(st.grounded){groundStep(dt,rollIn,pitchIn);
+  if(eng&&AC){eng.frequency.value=55+st.effThrottle*95+st.speed*.25;
+   eng.gainNode.gain.setTargetAtTime(muted?0:.012+st.effThrottle*.038,AC.currentTime,.06);}
+  return;}
  // fuel: lever vs effective thrust. Empty tank = no thrust, no flame.
  if(st.map===0)st.fuel=Math.max(0,st.fuel-dt*(.0022+st.throttle*.0045));
  else st.fuel=Math.max(.55,st.fuel-dt*.0006); // free flight never strands you
@@ -281,13 +375,16 @@ function step(dt){
  st.roll=lerp(st.roll,targetRoll,1-Math.exp(-dt*4.2));
  const ceil=st.map===0?760:1500;
  let pitchTarget=clamp(pitchIn,-1,1)*.5;
+ // hands-off glide trim on final with gear down: gentle descent the
+ // player flares out of with W, instead of pitch springing to level
+ if(pitchIn===0&&st.approach&&st.approach.onFinal&&st.gear>.5)pitchTarget=-.045;
  if(st.y>ceil-60)pitchTarget=Math.min(pitchTarget,Math.max(-.1,(ceil-st.y)/300));
  st.pitch=lerp(st.pitch,pitchTarget,1-Math.exp(-dt*3.4));
  st.heading+=Math.sin(st.roll)*dt*0.62*(110/Math.max(60,st.speed));
  if(st.map===0)st.heading=clamp(st.heading,-1.15,1.15); // gate course
  else st.heading=Math.atan2(Math.sin(st.heading),Math.cos(st.heading)); // free 360
  st.stall=st.speed<64&&st.pitch>.12;
- const targetSpeed=st.fuel>0?52+st.effThrottle*118-Math.sin(st.pitch)*36:44;
+ const targetSpeed=st.fuel>0?52+st.effThrottle*118-Math.sin(st.pitch)*36-st.gear*11:44;
  st.speed=lerp(st.speed,targetSpeed,1-Math.exp(-dt*.7));
  // wind: displayed value is the real lateral drift (m/s, signed).
  // Rain wind follows this session's single rain angle (sign and
@@ -308,6 +405,12 @@ function step(dt){
  st.headingRel=st.heading;
  // --- collisions first (segment order): fatal impact beats any gate/finish
  const surf=st.map?archSurfaceH(st.x,st.s):surfaceH(st.x,st.s);
+ if(st.map===1&&st.y<=GEAR_Y+.4&&prev.y>GEAR_Y-6){
+  // wheel-height contact: safe only as a proper runway touchdown;
+  // tryTouchdown handles the strip, anything else falls through to
+  // the fatal ground-contact rule below
+  if(tryTouchdown(prev))return;
+ }
  if(st.y<surf+5){
   const overWater=st.map?islandH(st.x,st.s)<SEA_Y
    :(Math.abs(st.x-riverX(st.s))<190&&surf<=4.5);
@@ -804,6 +907,9 @@ function render(t){
      M.rotZ(wreck?.72:-st.roll))));
   R.draw(jet.body,jm,null,6,wreck?[.16,.14,.13]:night?[.55,.6,.72]:[1,1,1]);
   R.draw(jet.glow,jm,null,2);
+  if(!wreck&&st.gear>.02&&st.map===1)
+   R.draw(jet.gear,M.mul(jm,M.trans(0,(1-st.gear)*3.6,0)),null,6,
+    night?[.6,.65,.75]:[1,1,1]);
   if(st.effThrottle>0.25&&st.mode!=='title'&&st.mode!=='crash'){
    const fl=(0.1+st.effThrottle*0.5)*(1+Math.sin(t*43)*0.045+Math.sin(t*71)*0.03);
    const fw=0.55+st.effThrottle*0.3;
@@ -845,7 +951,7 @@ function render(t){
 }
 
 // deterministic screenshot poses, consistent with the real rules
-if(shot&&['cover','islands','airport','nightrain','title','blizzard','station','forest','fire','heli'].includes(shot)){
+if(shot&&['cover','islands','airport','landing','approach','nightrain','title','blizzard','station','forest','fire','heli'].includes(shot)){
  const poses={
   cover:{mode:'fly',map:0,period:0,weather:'clear',s:1010,x:riverX(1010)+5,y:186,heading:.05,roll:.24,pitch:.04,
    speed:104,throttle:.7,effThrottle:.7,fuel:.9,hull:1,gate:0,hits:0,misses:0,centres:0,
@@ -863,6 +969,13 @@ if(shot&&['cover','islands','airport','nightrain','title','blizzard','station','
    speed:96,throttle:.66,effThrottle:.66,fuel:.9,hull:1,gate:0,hits:0,misses:0,centres:0,
    results:[],chain:0,bestChain:0,score:0,time:2.0,vs:1,agl:98,msg:'',msgT:0},
   title:{mode:'title',map:1,mapSettings:[{period:0,weather:0},{period:1,weather:3}]},
+  landing:{mode:'fly',map:1,period:0,weather:'clear',x:1152,y:36.5,s:-970,heading:.95,roll:0,pitch:.03,
+   speed:44,throttle:.08,effThrottle:.08,fuel:.9,hull:1,flown:5200,time:52,vs:0,agl:5,
+   gear:1,gearTarget:1,grounded:true,touchdown:'SMOOTH TOUCHDOWN',landings:1,
+   msg:'SMOOTH TOUCHDOWN',msgT:2,msgCol:'#5fe3d0'},
+  approach:{mode:'fly',map:1,period:0,weather:'clear',x:354,y:96,s:-1539,heading:.95,roll:.04,pitch:-.05,
+   speed:82,throttle:.3,effThrottle:.3,fuel:.9,hull:1,flown:4600,time:46,vs:-5.5,agl:64,
+   gear:1,gearTarget:1,msg:'',msgT:0},
   forest:{mode:'fly',map:0,period:0,weather:'clear',s:2350,x:riverX(2350)-40,y:150,heading:.18,roll:.2,pitch:.02,
    speed:102,throttle:.68,effThrottle:.68,fuel:.9,hull:1,gate:1,hits:1,misses:0,centres:0,
    results:['hit'],chain:1,bestChain:1,score:160,time:12,vs:1,agl:140,msg:'',msgT:0},
@@ -874,7 +987,7 @@ if(shot&&['cover','islands','airport','nightrain','title','blizzard','station','
  Object.assign(st,poses[shot]);
  st.mapName=MAPS[st.map].name;st.mapTag=MAPS[st.map].tag;st.envLabel=envLabel();
  st.mission={...MISSIONS[0],need:8,wind:st.weather==='blizzard'?11:st.weather==='rain'?6:2.5};
- st.headingRel=st.heading||0;st.windNow=st.mission.wind*.6;st.returnDist=0;
+ st.headingRel=st.heading||0;st.windNow=st.mission.wind*.6;st.returnDist=0;st.approach=approachInfo();
  if(shot==='heli'){Object.assign(st,{mode:'crash',map:0,period:0,weather:'clear',
    s:3600,x:riverX(3600)+330,y:120,heading:.3,roll:0,pitch:0,speed:0,
    throttle:0,effThrottle:0,fuel:.6,hull:0,gate:2,hits:2,misses:0,centres:0,
@@ -908,4 +1021,4 @@ if(shot&&['cover','islands','airport','nightrain','title','blizzard','station','
   render(now/1000);requestAnimationFrame(loop);};
  requestAnimationFrame(loop);
 }
-window.__game={st,step,launch,GATES,BRIDGES,FINISH_S,keys,riverX,islandH,archSurfaceH,returnToBay,WORLD_COLLIDERS,ARCH_COLLIDERS,FIRE_STATION,world,arch,forestStats:()=>activeForest().stats(),heli,heliTripsForDistance,updateHeli,waterStats,precipStats,precipCount:()=>precip.length,waterDrops:()=>waterDrops,planDrop,revive:()=>launch(false,true),fullRestart:()=>launch(false,false)};
+window.__game={st,step,launch,GATES,BRIDGES,FINISH_S,keys,riverX,islandH,archSurfaceH,returnToBay,WORLD_COLLIDERS,ARCH_COLLIDERS,FIRE_STATION,world,arch,forestStats:()=>activeForest().stats(),heli,heliTripsForDistance,updateHeli,waterStats,precipStats,precipCount:()=>precip.length,waterDrops:()=>waterDrops,planDrop,RUNWAY,runwayLocal,runwayPoint,approachInfo,revive:()=>launch(false,true),fullRestart:()=>launch(false,false)};
