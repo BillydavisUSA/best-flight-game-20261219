@@ -20,6 +20,12 @@ clear/rain/blizzard/random weather, chosen before every flight.
   long ridge islands in open ocean. No gates, no timer, no forced finish:
   turn a full 360 degrees, thread the rock arch,
   and use the return-to-islands guidance over open sea (B returns to the bay).
+  The 960 m runway is landable in both directions: press G for gear,
+  follow the approach banner (distance, glide, centreline), flare and
+  touch down gently and aligned, brake with Space/S, steer with A/D,
+  then throttle up and pull up at 66 m/s to take off again. A gear-up,
+  misaligned, wing-down, nose-first, too-fast or high-sink touchdown
+  still crashes, as does touching ground anywhere else.
 
 Weather changes wind, visibility and precipitation (independent 3D
 rain/snow particles; each rain session draws one slant within 15 degrees
@@ -48,13 +54,15 @@ firefighting and burned forest persist and keep running; RESTART
 - Arrows / WASD or mouse-drag — fly (drag up to climb)
 - Q / E, Shift, or mouse wheel — throttle
 - C — camera (chase / cockpit / side tracking), B — return to bay (map 2)
+- G — landing gear (map 2), Space / S — wheel brakes on rollout
 - P — pause (resume / restart / menu), R — restart, M — mute
 - Menu — 1/2 map, T time, W weather, Enter start; or tap/click
 - Touch — left joystick, THR +/− buttons, pause/camera buttons, tap menu
 
 Consecutive gate hits build a chain multiplier (centre hits counted
 separately). ANY contact -- terrain, water, bridge deck or tower, tree,
-rock or building -- crashes the jet immediately on first touch.
+rock or building -- crashes the jet immediately on first touch; the one
+exception is a proper gear-down runway touchdown on map 2 (above).
 Fixed-step simulation with interpolated gate-plane crossing, so results
 do not drift with frame rate. Grades S–D; S needs 11+ gates and 6+ centre
 hits. Best scores are kept per map/time/weather.
