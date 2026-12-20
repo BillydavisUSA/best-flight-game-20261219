@@ -1,18 +1,15 @@
 <!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sunspill Skies — a ring-running flight game</title>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Glacier Rush — K-17 Vesper</title>
 <style>
-  html, body { margin: 0; padding: 0; height: 100%; background: #0b1626; overflow: hidden; }
-  #wrap { position: fixed; inset: 0; display: grid; place-items: center;
-          background: radial-gradient(120% 90% at 50% 10%, #16324f 0%, #0b1626 70%); }
-  canvas { display: block; box-shadow: 0 18px 60px rgba(0,0,0,.55); border-radius: 6px; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
-</style>
-</head>
-<body>
-<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
-<script type="module" src="./src/main.js"></script>
-</body>
-</html>
+html,body{margin:0;height:100%;background:#07111d;overflow:hidden;font-family:Inter,system-ui,sans-serif}
+#wrap{position:fixed;inset:0;display:grid;place-items:center;background:radial-gradient(120% 90% at 50% 0%,#17334d,#07111d 72%)}
+#stage{position:relative;width:min(100vw,177.78vh);aspect-ratio:16/9;box-shadow:0 18px 60px #0009}
+canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;user-select:none;-webkit-user-select:none}
+#hud{z-index:2}
+</style></head><body><div id="wrap"><div id="stage">
+<canvas id="gl" width="1280" height="720"></canvas>
+<canvas id="hud" width="1280" height="720"></canvas>
+</div></div>
+<script type="module" src="./src/main.js"></script></body></html>
