@@ -4,54 +4,69 @@
 
 # Glacier Rush — K-17 Vesper
 
-A real-time 3D canyon time-trial flight game in WebGL, written from scratch
-with no libraries and no network access. Pilot the K-17 Vesper jet down a
-glacier canyon: thread 12 gates, duck under three suspension bridges, and
-keep the hull intact.
+A real-time 3D flight game in WebGL, written from scratch with no
+libraries and no network access. Two maps share day/night and
+clear/rain/blizzard/random weather, chosen before every flight.
 
-## Modes
-Hit at least 8 of 12 gates and cross the orange finish arch to complete a
-run; misses are tracked separately and zero-hit runs fail.
-- **Glacier Rush** — day time trial down the canyon.
-- **Ember Canyon** — low-fuel supply run at golden hour: thread the green
-  supply rings to refuel (empty tank = glide, no thrust).
-- **Night Run** — after dark under a 320 m ceiling; emissive bridge lamps
-  and gates guide you.
+## Maps
+- **Glacier Canyon (gate run)** — thread 12 gates down a glacier canyon,
+  hit at least 8, and cross the orange finish arch. A fire station with
+  hose tower, helipad helicopter and ladder trucks sits on the right
+  bank before the first bridge. Misses are tracked
+  separately; zero-hit runs fail. No forced supply or ceiling tasks.
+- **Storm Archipelago (free flight)** — twelve irregular islands: a large
+  main island with a bay and port town, an airport island with a lit
+  runway, lighthouse and sea-arch islands, outer-island villages and
+  long ridge islands in open ocean. No gates, no timer, no forced finish:
+  turn a full 360 degrees, thread the rock arch,
+  and use the return-to-islands guidance over open sea (B returns to the bay).
+
+Weather changes wind, visibility and precipitation (independent 3D
+rain/snow particles; each rain session draws one slant within 15 degrees
+of vertical and every drop shares it,
+never in the cockpit), never the gate rules or scoring. Random weather is
+drawn once per menu start; quick retry keeps the actual weather.
+
+Both canyon walls carry a continuous instanced forest (269,284 trees on
+map 1, 95,755 on map 2; ~6 m grid in the main band with overlapping
+crowns). Crash rules: water never burns; rain and blizzard douse land
+fires with no rescue dispatch. A clear-weather land crash ignites the
+wreck and the surrounding forest: fire spreads tree to tree (wind-biased)
+and crowns char down to black trunks. On map 1 the station helicopter is
+dispatched with a Bambi bucket -- it scoops from the river, then makes a
+forward pass over the fire releasing a real droplet stream that arcs
+under gravity, splashes where it lands, and only extinguishes trees
+inside the wetted footprint. Each trip removes a proportional share of
+the current fire over a number of trips set by the station-to-fire
+distance (100 m = 1 trip, 700 m = 3, 2400 m = 7, interpolated between),
+so the patch shrinks evenly and the final trip finishes it. After a
+crash, REVIVE (R) respawns the player while the crash site, helicopter
+firefighting and burned forest persist and keep running; RESTART
+(Shift+R) is the separate full reset.
 
 ## Controls
 - Arrows / WASD or mouse-drag — fly (drag up to climb)
 - Q / E, Shift, or mouse wheel — throttle
-- C — camera (chase / cockpit / side tracking)
-- P — pause (resume / restart / missions), R — restart, M — mute
-- Touch — left joystick, THR +/− buttons, pause/camera buttons, tap cards
+- C — camera (chase / cockpit / side tracking), B — return to bay (map 2)
+- P — pause (resume / restart / menu), R — restart, M — mute
+- Menu — 1/2 map, T time, W weather, Enter start; or tap/click
+- Touch — left joystick, THR +/− buttons, pause/camera buttons, tap menu
 
-Consecutive hits build a chain multiplier (centre hits counted separately).
-Terrain, water, bridge decks and towers damage the hull. Fixed-step
-simulation with interpolated gate-plane crossing, so results do not drift
-with frame rate. Grades S–D; S needs 11+ gates and 6+ centre hits.
+Consecutive gate hits build a chain multiplier (centre hits counted
+separately). ANY contact -- terrain, water, bridge deck or tower, tree,
+rock or building -- crashes the jet immediately on first touch.
+Fixed-step simulation with interpolated gate-plane crossing, so results
+do not drift with frame rate. Grades S–D; S needs 11+ gates and 6+ centre
+hits. Best scores are kept per map/time/weather.
 
 ## Tech
-Hand-rolled WebGL1 renderer (vertex colours, directional light, exponential
-fog, animated water sparkle), procedural terrain/river/forest/bridges,
-primitive-built jet, canvas HUD with tapes, compass, attitude indicator and
-moving minimap, synthesized engine audio. Everything is generated in code;
-there are no assets to download.
+Hand-rolled WebGL1 renderer (ACES grade, hemisphere ambient, height fog,
+procedural terrain shader, Fresnel water, soft clouds, GPU-instanced
+forest with chunk/LOD culling and a wildfire simulation), procedural
+canyon/archipelago worlds, primitive-built 11k-triangle jet, canvas HUD
+with tapes, compass, attitude indicator and moving minimap/radar,
+synthesized engine audio. Everything is generated in code; there are no
+assets to download and no network access.
 
 Entry for make.fun "Make the best flight game":
 https://make.fun/bounty/best-flight-game-20261219-1200
-
-## Renderer
-Hand-rolled WebGL1 pipeline: ACES filmic grade, hemisphere ambient,
-height fog, procedural fragment-shader terrain (fbm patchiness, slope rock,
-strata, noise snowline, forest AO), Fresnel water with sun-glint specular,
-metal clearcoat jet shading, soft clouds, exhaust trail and ground shadow.
-Fixed-seed procedural world (6,200 pines, 3 suspension bridges, lighthouse,
-village, buoys) — deterministic, no assets, no network.
-
-## Scoring & medals
-Consecutive hits raise the chain multiplier (up to 2×); time, hull and remaining fuel add a finish bonus only on a completed run. Medals: ACE CHAIN,
-CLEAN HULL, THREAD THE NEEDLE, NIGHT HAWK, MACH RUN. Grades S–D.
-
-Terrain: 24 m grid, 124,000 triangles (2x the first 3D build), carved
-river channel with gravel/wet-soil shoreline gradient, shallow-to-deep
-water strips, meadow mottling, grass tufts and riparian bushes. First gate sits 350 m ahead of spawn; no start gantry. Forest geometry is chunked along the course and culled by distance.
