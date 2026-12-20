@@ -6,6 +6,7 @@
 
 import { VIEW, COLOURS } from './config.js';
 import { clamp } from './random.js';
+import { weatherById } from './catalog.js';
 
 const FT_PER_M = 3.28;
 // Signed smallest angle from heading to a bearing, in [-180, 180).
@@ -22,6 +23,16 @@ function bearingX(bearing, heading) {
   return VIEW.width / 2 + relBearing(bearing, heading) * PX_PER_DEG;
 }
 
+// Chase-camera height: the camera rides above the aircraft, and the
+// lift grows as the aircraft gets low. Projecting from the aircraft's
+// own altitude made the ground plane edge-on below ~300 ft — fields
+// collapsed into one flat polygon, the runway shrank to a hairline at
+// the horizon, and near objects ballooned then vanished at the near
+// plane. With lift, low flight keeps a readable ground spread.
+export function cameraLift(plane) {
+  return clamp((720 - plane.y) * 0.42, 0, 270);
+}
+
 // Project a world point (z metres along course, x/y feet) to screen.
 // Returns null behind the camera.
 export function project(plane, z, x, y) {
@@ -29,11 +40,29 @@ export function project(plane, z, x, y) {
   if (dzFt < 60) return null;
   const scale = VIEW.fov / dzFt;
   const headingShift = -relBearing(90, plane.heading) * 9;
+  const camY = plane.y + cameraLift(plane);
   return {
     x: VIEW.width / 2 + (x - plane.x) * scale - headingShift * Math.min(1, dzFt / 9000),
-    y: VIEW.height * VIEW.horizon - (y - plane.y) * scale + plane.pitch * 3.2,
+    y: VIEW.height * VIEW.horizon - (y - camY) * scale + plane.pitch * 3.2,
     scale, dzFt,
   };
+}
+
+// Ground polygons must clip at the near plane, not vanish: a field
+// band, river ribbon or runway quad whose near edge is behind the
+// camera still covers the foreground. Clamping z to just ahead of
+// the camera approximates the clip; the canvas clips the rest.
+const NEAR_M = 22; // metres; must clear project's 60 ft near plane
+export function projectGround(plane, z, x, y = 0) {
+  return project(plane, Math.max(z, plane.z + NEAR_M), x, y);
+}
+
+// Billboard objects (trees, houses, towers) fade out as they reach
+// the camera instead of swelling to fill the screen and popping.
+// Returns 0..1 alpha for a projected point.
+export function nearAlpha(p, fadeFromFt = 1500, fadeToFt = 420) {
+  if (!p) return 0;
+  return clamp((p.dzFt - fadeToFt) / (fadeFromFt - fadeToFt), 0, 1);
 }
 
 export function drawScene(ctx, state) {
@@ -55,10 +84,13 @@ export function drawScene(ctx, state) {
   drawCloudShadows(ctx, state);
   // Aerial perspective over the far valley floor: distance blues
   // and lightens, so near fields pop against the far ones.
+  // Haze is a distance effect: at skimming height it must not lay a
+  // milky slab across the near ground (it hid the runway on final).
+  const hazeAmt = clamp(plane.y / 1100, 0.12, 1);
   const apY = VIEW.height * VIEW.horizon + plane.pitch * 3.2;
   const ap = ctx.createLinearGradient(0, apY - 10, 0, apY + 230);
-  ap.addColorStop(0, 'rgba(178,206,232,0.42)');
-  ap.addColorStop(0.45, 'rgba(178,206,232,0.16)');
+  ap.addColorStop(0, `rgba(178,206,232,${0.42 * hazeAmt})`);
+  ap.addColorStop(0.45, `rgba(178,206,232,${0.16 * hazeAmt})`);
   ap.addColorStop(1, 'rgba(178,206,232,0)');
   ctx.fillStyle = ap;
   ctx.fillRect(-320, apY - 10, VIEW.width + 640, 240);
@@ -66,7 +98,7 @@ export function drawScene(ctx, state) {
   const hazeY = VIEW.height * VIEW.horizon + plane.pitch * 3.2;
   const haze = ctx.createLinearGradient(0, hazeY - 46, 0, hazeY + 60);
   haze.addColorStop(0, 'rgba(214,230,242,0)');
-  haze.addColorStop(0.55, 'rgba(214,230,242,0.34)');
+  haze.addColorStop(0.55, `rgba(214,230,242,${0.34 * hazeAmt})`);
   haze.addColorStop(1, 'rgba(214,230,242,0)');
   ctx.fillStyle = haze;
   ctx.fillRect(-320, hazeY - 46, VIEW.width + 640, 106);
@@ -75,6 +107,7 @@ export function drawScene(ctx, state) {
   drawBirds(ctx, state);
   ctx.restore();
 
+  drawAlternateStrip(ctx, state);
   drawParticles(ctx, state);
   drawAircraftShadow(ctx, state);
   if (state.camera === 'cockpit') drawCockpit(ctx, state);
@@ -98,6 +131,40 @@ export function drawScene(ctx, state) {
   vig.addColorStop(1, 'rgba(8,18,30,0.20)');
   ctx.fillStyle = vig;
   ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  drawLightGrade(ctx, state.light ?? 'morning');
+  drawAtmosphere(ctx, state);
+}
+
+// Time-of-day / weather grade (L key cycles all six catalog skies):
+// golden warms, dusk cools into blue, storm drops a lead-grey deck,
+// night goes near-black so the emissive lights carry the frame, and
+// smoke turns the whole valley amber-brown. Grades are overlays only —
+// the terrain, river and parallax maths underneath never changes.
+const LIGHT_GRADES = {
+  golden: ['rgba(255,140,40,0.20)', 'rgba(255,170,70,0.08)', 'rgba(120,50,90,0.16)'],
+  dusk: ['rgba(30,40,110,0.34)', 'rgba(70,50,120,0.22)', 'rgba(10,16,50,0.38)'],
+  storm: ['rgba(16,26,42,0.58)', 'rgba(38,54,72,0.46)', 'rgba(10,18,30,0.52)'],
+  night: ['rgba(3,6,20,0.72)', 'rgba(8,16,42,0.62)', 'rgba(2,4,14,0.74)'],
+  smoke: ['rgba(64,30,14,0.62)', 'rgba(138,64,24,0.50)', 'rgba(46,22,10,0.58)'],
+};
+function drawLightGrade(ctx, light) {
+  const stops = LIGHT_GRADES[light];
+  if (!stops) return;
+  const g = ctx.createLinearGradient(0, 0, VIEW.width, VIEW.height);
+  g.addColorStop(0, stops[0]);
+  g.addColorStop(0.55, stops[1]);
+  g.addColorStop(1, stops[2]);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  if (light === 'dusk' || light === 'night' || light === 'storm') {
+    // Airfield / village lights prick through the blue.
+    ctx.fillStyle = 'rgba(255,210,120,0.85)';
+    for (let i = 0; i < 46; i++) {
+      const lx = (i * 173) % VIEW.width;
+      const ly = VIEW.height * 0.52 + ((i * 97) % 190);
+      ctx.beginPath(); ctx.arc(lx, ly, i % 5 === 0 ? 2.4 : 1.4, 0, 6.29); ctx.fill();
+    }
+  }
 }
 
 function drawSky(ctx, plane, time = 0) {
@@ -270,6 +337,10 @@ function drawPeaks(ctx, { plane, world }) {
   for (const peak of sorted) {
     const base = project(plane, peak.z, peak.x, 0);
     if (!base || base.dzFt > 90000) continue;
+    // A peak abeam the camera would fill the frame and pop at the
+    // near plane; fade it out over the last stretch instead.
+    ctx.globalAlpha = nearAlpha(base, 5200, 1500);
+    if (ctx.globalAlpha <= 0.02) { ctx.globalAlpha = 1; continue; }
     const apex = project(plane, peak.z, peak.x, peak.height);
     const halfW = peak.width * base.scale;
     const far = base.dzFt > 26000;
@@ -494,6 +565,7 @@ function drawPeaks(ctx, { plane, world }) {
       ctx.fillStyle = `rgba(190,214,235,${Math.min(0.42, (base.dzFt - 26000) / 90000)})`;
       traceRidge(0, steps); ctx.fill();
     }
+    ctx.globalAlpha = 1;
   }
 }
 
@@ -555,10 +627,13 @@ function drawGround(ctx, { plane, world, time }) {
   const startZ = Math.floor(plane.z / step) * step;
   for (let i = 46; i >= 0; i--) {
     const z0 = startZ + i * step, z1 = z0 + step;
-    const nearL = project(plane, z0, plane.x - 15000, 0);
-    const nearR = project(plane, z0, plane.x + 15000, 0);
-    const farL = project(plane, z1, plane.x - 15000, 0);
-    const farR = project(plane, z1, plane.x + 15000, 0);
+    // Field span is world-anchored: centring it on plane.x made every
+    // boundary swim sideways as the aircraft steered. Near edge clips
+    // at the camera instead of dropping the whole foreground band.
+    const nearL = projectGround(plane, z0, -15000, 0);
+    const nearR = projectGround(plane, z0, 15000, 0);
+    const farL = projectGround(plane, z1, -15000, 0);
+    const farR = projectGround(plane, z1, 15000, 0);
     if (!nearL || !farL) continue;
     const bandIndex = Math.floor(z0 / step);
     // Patchwork: greens, wheat gold, ploughed umber and pale pasture,
@@ -605,7 +680,7 @@ function drawGround(ctx, { plane, world, time }) {
         const along = hash01(bandIndex + s * 3) > 0.5;
         ctx.strokeStyle = crop === 5 ? 'rgba(52,36,20,0.35)'
           : crop === 3 ? 'rgba(255,240,190,0.4)' : 'rgba(255,246,205,0.18)';
-        ctx.lineWidth = Math.max(0.8, 5 * (nearL.scale || 0.01));
+        ctx.lineWidth = clamp(5 * (nearL.scale || 0.01), 0.8, 5);
         for (const t of [0.08, 0.2, 0.32, 0.44, 0.56, 0.68, 0.8, 0.92]) {
           ctx.beginPath();
           if (along) {
@@ -619,10 +694,10 @@ function drawGround(ctx, { plane, world, time }) {
         }
         // Hedgerow seam with a darker tree line on the boundary.
         ctx.strokeStyle = 'rgba(38,66,30,0.5)';
-        ctx.lineWidth = Math.max(1, 11 * (nearL.scale || 0.01));
+        ctx.lineWidth = clamp(11 * (nearL.scale || 0.01), 1, 9);
         ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(d.x, d.y); ctx.stroke();
         ctx.strokeStyle = 'rgba(70,120,52,0.55)';
-        ctx.lineWidth = Math.max(0.8, 5 * (nearL.scale || 0.01));
+        ctx.lineWidth = clamp(5 * (nearL.scale || 0.01), 0.8, 5);
         ctx.beginPath(); ctx.moveTo(a.x, a.y - 1); ctx.lineTo(d.x, d.y - 1); ctx.stroke();
         // Hedgerow bushes: knobbly seeded blobs along the seam, with
         // gaps where a gate or track breaks through.
@@ -631,10 +706,11 @@ function drawGround(ctx, { plane, world, time }) {
             const ht = (hb + hash01(bandIndex * 3.3 + s * 11 + hb)) / 6;
             if (hash01(bandIndex + s * 7 + hb * 13) < 0.18) continue;
             // Hedge stops at the bank: no bush sliced by the water.
-            const bushX = plane.x - 15000 + edges[s] * 30000;
+            const bushX = -15000 + edges[s] * 30000;
             if (nearWater(bushX, z0 + ht * step, 60)) continue;
             const hx = a.x + (d.x - a.x) * ht, hy = a.y + (d.y - a.y) * ht;
-            const hr = Math.max(1.2, (26 + hash01(hb * 7 + s) * 22) * (nearL.scale || 0.01));
+            if (hx < -90 || hx > VIEW.width + 90 || hy > VIEW.height + 60) continue;
+            const hr = clamp((26 + hash01(hb * 7 + s) * 22) * (nearL.scale || 0.01), 1.2, 34);
             // Layered bush: dark core, mid leaves, sunlit top, and
             // hawthorn blossom / berry flecks on some stretches.
             ctx.fillStyle = 'rgba(34,64,30,0.95)';
@@ -672,23 +748,23 @@ function drawGround(ctx, { plane, world, time }) {
     if (i < 9) {
       for (let g = 0; g < 26; g++) {
         const gh = hash01(bandIndex * 131.7 + g * 17.3);
-        const gx = plane.x + (hash01(bandIndex * 57.1 + g * 29.7) - 0.5) * 9000;
+        const gx = (hash01(bandIndex * 57.1 + g * 29.7) - 0.5) * 9000;
         const gz = z0 + gh * step;
         if (gz > 14200 && Math.abs(gx) < 1000) continue;
         if (nearWater(gx, gz, 20)) continue;
         const p = project(plane, gz, gx, 0);
         if (!p) continue;
-        const gs = Math.max(1, 30 * p.scale);
+        const gs = clamp(30 * p.scale, 1, 24);
         ctx.fillStyle = g % 3 ? 'rgba(28,64,30,0.28)' : 'rgba(190,224,140,0.30)';
         ctx.beginPath(); ctx.ellipse(p.x, p.y, gs, gs * 0.26, 0, 0, 6.29); ctx.fill();
       }
     }
     // Occasional irrigation circle, a pale disc with a hub and spoke.
     if (i < 18 && bandIndex % 11 === 5) {
-      const cx = plane.x + (hash01(bandIndex * 7) - 0.5) * 5200;
+      const cx = (hash01(bandIndex * 7) - 0.5) * 5200;
       if (Math.abs(cx) > 900 && !nearWater(cx, z0 + step / 2, 620)) {
         const p = project(plane, z0 + step / 2, cx, 0);
-        if (p) {
+        if (p && p.dzFt > 900) {
           const r = 620 * p.scale;
           ctx.fillStyle = 'rgba(122,178,84,0.75)';
           ctx.beginPath(); ctx.ellipse(p.x, p.y, r, r * 0.34, 0, 0, 6.29); ctx.fill();
@@ -729,7 +805,7 @@ function drawGround(ctx, { plane, world, time }) {
     // A farm track crossing the valley every few bands, with a pale
     // dust centreline.
     if (i < 24 && bandIndex % 6 === 2) {
-      const l0 = project(plane, z0, plane.x - 7000, 0), r0 = project(plane, z0, plane.x + 7000, 0);
+      const l0 = projectGround(plane, z0, -7000, 0), r0 = projectGround(plane, z0, 7000, 0);
       if (l0 && r0) {
         ctx.strokeStyle = 'rgba(196,172,122,0.85)';
         ctx.lineWidth = Math.min(16, Math.max(1, 46 * l0.scale));
@@ -749,7 +825,7 @@ function drawGround(ctx, { plane, world, time }) {
         if (nearWater(sx, sz, 150)) continue;
         const p = project(plane, sz, sx, 0);
         if (!p) continue;
-        const r = Math.max(2, 150 * p.scale);
+        const r = clamp(150 * p.scale, 2, 90);
         ctx.fillStyle = scar % 2 ? 'rgba(160,132,92,0.55)' : 'rgba(128,104,72,0.5)';
         ctx.beginPath(); ctx.ellipse(p.x, p.y, r, r * 0.3, 0.2, 0, 6.29); ctx.fill();
         ctx.fillStyle = 'rgba(96,76,50,0.45)';
@@ -762,7 +838,7 @@ function drawGround(ctx, { plane, world, time }) {
       const px = (hash01(bandIndex * 71.9) - 0.5) * 7200;
       if (Math.abs(px) > 900 && !nearWater(px, z0 + step * 0.5, 340)) {
         const p = project(plane, z0 + step * 0.5, px, 0);
-        if (p) {
+        if (p && p.dzFt > 650) {
           const r = Math.max(3, 300 * p.scale);
           ctx.fillStyle = 'rgba(146,124,88,0.9)';
           ctx.beginPath(); ctx.ellipse(p.x, p.y, r * 1.14, r * 0.4, 0, 0, 6.29); ctx.fill();
@@ -814,7 +890,8 @@ function drawGround(ctx, { plane, world, time }) {
         if (nearWater(cx, cz, 60)) continue;
         const p = project(plane, cz, cx, 0);
         if (!p) continue;
-        const s = Math.max(1.2, 40 * p.scale);
+        if (p.dzFt < 520) continue;
+        const s = clamp(40 * p.scale, 1.2, 42);
         ctx.fillStyle = 'rgba(30,50,28,0.35)';
         ctx.beginPath(); ctx.ellipse(p.x + s * 0.3, p.y, s * 0.8, s * 0.18, 0, 0, 6.29); ctx.fill();
         const coat = ['#f0ead8', '#8a5a38', '#3a3430'][cow % 3];
@@ -874,7 +951,8 @@ function drawGround(ctx, { plane, world, time }) {
         if (nearWater(bx, bz, 70)) continue;
         const p = project(plane, bz, bx, 0);
         if (!p) continue;
-        const r = Math.max(1.4, 34 * p.scale);
+        if (p.dzFt < 480) continue;
+        const r = clamp(34 * p.scale, 1.4, 40);
         ctx.fillStyle = 'rgba(60,48,24,0.35)';
         ctx.beginPath(); ctx.ellipse(p.x + r * 0.5, p.y, r * 1.05, r * 0.26, 0, 0, 6.29); ctx.fill();
         // Cylindrical bale: shaded barrel side, spiral end face,
@@ -938,7 +1016,10 @@ function drawGround(ctx, { plane, world, time }) {
         if (treeZ > 14200 && Math.abs(treeX) < 900) continue; // airfield clear
         const p = project(plane, treeZ, treeX, 0);
         if (!p) continue;
-        const s = Math.max(1.5, (78 + hash * 55) * p.scale);
+        const treeAlpha = nearAlpha(p, 1700, 460);
+        if (treeAlpha <= 0.02) continue;
+        ctx.globalAlpha = treeAlpha;
+        const s = clamp((78 + hash * 55) * p.scale, 1.5, 175);
         // Ground shadow, trunk, then a layered pine/broadleaf canopy
         // with a sunlit crown.
         // Morning shadow thrown west, longer than the canopy is wide.
@@ -1044,15 +1125,92 @@ function drawGround(ctx, { plane, world, time }) {
             ctx.fill();
           }
         }
+        ctx.globalAlpha = 1;
       }
     }
   }
+  drawNearGround(ctx, plane);
   drawFoothills(ctx, plane);
   drawOutcrops(ctx, plane);
   drawValleyRoad(ctx, plane);
   drawRiver(ctx, plane, time || 0);
   drawSettlements(ctx, plane);
   drawRunway(ctx, plane, world);
+}
+
+// Near-ground detail: the 420 m field bands are far too coarse for
+// the foreground at low altitude — one flat polygon filled the whole
+// lower screen. This world-anchored cell layer (geometric z spacing,
+// 500 ft lateral cells) lays patchwork tints, crop rows and grass
+// flecks over the nearest 1.4 km so the ground rushes past with
+// scale at any height. Cells skip water and the runway strip; the
+// river/road/runway paint over them afterwards.
+function drawNearGround(ctx, plane) {
+  const edges = [22, 32, 46, 68, 100, 150, 225, 335, 500, 750, 1100, 1450];
+  const cellW = 500;
+  const xFrom = Math.floor((plane.x - 5200) / cellW) * cellW;
+  for (let r = edges.length - 2; r >= 0; r--) {
+    const z0 = plane.z + edges[r], z1 = plane.z + edges[r + 1];
+    // World row id from the far edge so tints hold still as we fly.
+    const rowId = Math.floor(z1 / 60);
+    for (let cx = xFrom; cx < plane.x + 5200; cx += cellW) {
+      const midX = cx + cellW / 2, midZ = (z0 + z1) / 2;
+      if (nearWater(midX, midZ, 40)) continue;
+      if (midZ > 14100 && Math.abs(midX) < 1150) continue;
+      const p00 = projectGround(plane, z0, cx, 0);
+      const p01 = projectGround(plane, z0, cx + cellW, 0);
+      const p11 = projectGround(plane, z1, cx + cellW, 0);
+      const p10 = projectGround(plane, z1, cx, 0);
+      if (!p00 || !p01 || !p11 || !p10) continue;
+      if (p10.y < -40 && p11.y < -40) continue;
+      const h = hash01(rowId * 131.7 + cx * 0.013);
+      const fade = clamp(1 - edges[r] / 1500, 0.25, 1);
+      ctx.fillStyle = h > 0.62
+        ? `rgba(255,246,196,${0.13 * fade})`
+        : h > 0.3 ? `rgba(26,58,28,${0.12 * fade})`
+          : `rgba(120,170,80,${0.10 * fade})`;
+      ctx.beginPath();
+      ctx.moveTo(p00.x, p00.y); ctx.lineTo(p01.x, p01.y);
+      ctx.lineTo(p11.x, p11.y); ctx.lineTo(p10.x, p10.y);
+      ctx.closePath(); ctx.fill();
+      // Cell seams: the longitudinal edge reads as a furrow/hedge
+      // line converging ahead, the transverse edge as a track.
+      ctx.strokeStyle = `rgba(34,64,30,${0.20 * fade})`;
+      ctx.lineWidth = clamp(7 * p10.scale, 0.7, 3);
+      ctx.beginPath(); ctx.moveTo(p00.x, p00.y); ctx.lineTo(p10.x, p10.y); ctx.stroke();
+      if (r < 7) {
+        ctx.strokeStyle = `rgba(52,84,38,${0.13 * fade})`;
+        ctx.beginPath(); ctx.moveTo(p10.x, p10.y); ctx.lineTo(p11.x, p11.y); ctx.stroke();
+        // Crop rows inside the cell, along the course.
+        ctx.strokeStyle = h > 0.5
+          ? `rgba(255,244,200,${0.13 * fade})` : `rgba(24,52,26,${0.13 * fade})`;
+        ctx.lineWidth = clamp(4 * p10.scale, 0.6, 3);
+        for (const t of [0.25, 0.5, 0.75]) {
+          const a = projectGround(plane, z0, cx + cellW * t, 0);
+          const b = projectGround(plane, z1, cx + cellW * t, 0);
+          if (!a || !b) continue;
+          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+        }
+      }
+    }
+  }
+  // Grass flecks on a world grid, jittered by hash: foreground scale
+  // cues that stream past without swimming.
+  for (let gz = Math.floor(plane.z / 42) * 42; gz < plane.z + 760; gz += 42) {
+    for (let gx = -4200; gx <= 4200; gx += 300) {
+      const h = hash01(gz * 0.37 + gx * 0.011);
+      if (h < 0.42) continue;
+      const x = gx + (h - 0.5) * 190;
+      const z = gz + hash01(gx * 0.017 + gz) * 30;
+      if (nearWater(x, z, 16)) continue;
+      if (z > 14100 && Math.abs(x) < 1000) continue;
+      const p = project(plane, z, x, 0);
+      if (!p || p.y > VIEW.height + 30) continue;
+      const s = clamp(26 * p.scale, 1, 20);
+      ctx.fillStyle = h > 0.72 ? 'rgba(196,228,146,0.34)' : 'rgba(26,62,30,0.30)';
+      ctx.beginPath(); ctx.ellipse(p.x, p.y, s, s * 0.24, 0, 0, 6.29); ctx.fill();
+    }
+  }
 }
 
 // Rolling foothills shouldering the valley: the flat field floor rises
@@ -1077,7 +1235,7 @@ function drawFoothills(ctx, plane) {
       const pts = [];
       for (const [z, t] of [[z0, 0], [z0, 0.45], [z0, 1], [z1, 1], [z1, 0.45], [z1, 0]]) {
         const x = side * (2320 + t * 3100);
-        pts.push(project(plane, z, x, prof(z, t)));
+        pts.push(projectGround(plane, z, x, prof(z, t)));
       }
       if (pts.some((p) => !p)) continue;
       const shade = 0.5 + hash01(Math.floor(z0 / step) * 3 + side) * 0.5;
@@ -1092,10 +1250,10 @@ function drawFoothills(ctx, plane) {
       // Contour shading lines following the slope.
       if (i < 24) {
         ctx.strokeStyle = 'rgba(34,64,36,0.25)';
-        ctx.lineWidth = Math.max(1, 6 * pts[0].scale);
+        ctx.lineWidth = clamp(6 * pts[0].scale, 1, 5);
         for (const t of [0.3, 0.62]) {
-          const a = project(plane, z0, side * (2320 + t * 3100), prof(z0, t));
-          const b = project(plane, z1, side * (2320 + t * 3100), prof(z1, t));
+          const a = projectGround(plane, z0, side * (2320 + t * 3100), prof(z0, t));
+          const b = projectGround(plane, z1, side * (2320 + t * 3100), prof(z1, t));
           if (!a || !b) continue;
           ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
         }
@@ -1103,7 +1261,7 @@ function drawFoothills(ctx, plane) {
         if (hash01(Math.floor(z0 / step) * 6.1 + side * 4) > 0.5) {
           const sp = project(plane, z0 + step / 2, side * 2380, 6);
           if (sp) {
-            const sw = Math.max(3, 520 * sp.scale);
+            const sw = clamp(520 * sp.scale, 3, 220);
             ctx.fillStyle = 'rgba(172,166,148,0.5)';
             ctx.beginPath();
             ctx.moveTo(sp.x - sw / 2, sp.y);
@@ -1119,8 +1277,8 @@ function drawFoothills(ctx, plane) {
           const gt = 0.95;
           const top = project(plane, gz, side * (2320 + gt * 3100), prof(gz, gt));
           const bot = project(plane, gz + 60, side * (2320 + 0.18 * 3100), prof(gz, 0.18));
-          if (!top || !bot) continue;
-          ctx.lineWidth = Math.max(0.8, 9 * top.scale);
+          if (!top || !bot || top.dzFt < 700) continue;
+          ctx.lineWidth = clamp(9 * top.scale, 0.8, 6);
           ctx.beginPath(); ctx.moveTo(top.x, top.y);
           ctx.quadraticCurveTo((top.x + bot.x) / 2 + side * 6, (top.y + bot.y) / 2, bot.x, bot.y);
           ctx.stroke();
@@ -1131,8 +1289,8 @@ function drawFoothills(ctx, plane) {
           const t = 0.25 + h1 * 0.75;
           const z = z0 + hash01(z0 * 0.02 + s * 7) * step;
           const p = project(plane, z, side * (2320 + t * 3100), prof(z, t));
-          if (!p) continue;
-          const r = Math.max(1.2, 46 * p.scale);
+          if (!p || p.dzFt < 600) continue;
+          const r = clamp(46 * p.scale, 1.2, 34);
           ctx.fillStyle = h1 > 0.5 ? 'rgba(38,78,40,0.85)' : 'rgba(54,96,46,0.85)';
           ctx.beginPath();
           ctx.moveTo(p.x - r, p.y); ctx.lineTo(p.x, p.y - r * 1.9); ctx.lineTo(p.x + r, p.y);
@@ -1157,8 +1315,8 @@ function drawOutcrops(ctx, plane) {
       const z = z0 + hash01(band * 7.3) * step;
       const prof = hillHeight(z, side) * (t * t * 1.9);
       const p = project(plane, z, side * (2320 + t * 3100), prof);
-      if (!p) continue;
-      const w = Math.max(2, 260 * p.scale), h = w * 0.42;
+      if (!p || p.dzFt < 700) continue;
+      const w = clamp(260 * p.scale, 2, 190), h = w * 0.42;
       ctx.fillStyle = 'rgba(96,102,110,0.92)';
       ctx.beginPath();
       ctx.moveTo(p.x - w / 2, p.y);
@@ -1190,16 +1348,22 @@ function riverBankPoint(plane, z, offsetFt) {
   const len = Math.hypot(dxFt, dzFt);
   // Normal to the flow, in (x feet, z metres) world units.
   const nx = dzFt / len, nz = -dxFt / len / FT_PER_M;
-  return project(plane, z + nz * offsetFt, riverX(z) + nx * offsetFt, 0);
+  return projectGround(plane, z + nz * offsetFt, riverX(z) + nx * offsetFt, 0);
 }
 
 function riverRibbon(ctx, plane, widthFn, zFrom, zTo) {
   const left = [], right = [];
-  for (let z = zFrom; z <= zTo; z += 90) {
+  // Adaptive sampling: 90 m steps chord across bends in the near
+  // field and the ribbon edge visibly facets at low altitude.
+  let z = Math.max(zFrom, plane.z + NEAR_M);
+  while (z <= zTo) {
+    const ahead = z - plane.z;
+    const stepZ = ahead < 320 ? 20 : ahead < 1300 ? 48 : 90;
     const w = widthFn(z);
     const l = riverBankPoint(plane, z, -w.left);
     const r = riverBankPoint(plane, z, w.right);
     if (l && r) { left.push(l); right.push(r); }
+    z += stepZ;
   }
   if (left.length < 2) return false;
   ctx.beginPath();
@@ -1280,7 +1444,7 @@ function drawRiver(ctx, plane, time) {
       if (dash && pen) ctx.lineTo(p.x, p.y);
       else ctx.moveTo(p.x, p.y);
       pen = dash;
-      ctx.lineWidth = Math.max(0.7, 8 * p.scale);
+      ctx.lineWidth = clamp(8 * p.scale, 0.7, 6);
     }
     ctx.stroke();
   }
@@ -1293,7 +1457,7 @@ function drawRiver(ctx, plane, time) {
     if (!p) continue;
     ctx.fillStyle = `rgba(255,252,235,${0.25 + twinkle * 0.5})`;
     ctx.beginPath();
-    ctx.ellipse(p.x, p.y, Math.max(1, 15 * p.scale), Math.max(0.6, 4 * p.scale), 0, 0, 6.29);
+    ctx.ellipse(p.x, p.y, clamp(15 * p.scale, 1, 22), clamp(4 * p.scale, 0.6, 7), 0, 0, 6.29);
     ctx.fill();
   }
   ctx.lineCap = 'butt';
@@ -1303,8 +1467,8 @@ function drawRiver(ctx, plane, time) {
       const h = hash01(z * 0.021 + side * 3);
       if (h < 0.3) continue;
       const p = riverBankPoint(plane, z, side * (riverHalfWidth(z) + 30 + h * 34));
-      if (!p) continue;
-      const s = Math.max(1.4, 40 * p.scale);
+      if (!p || p.dzFt < 430) continue;
+      const s = clamp(40 * p.scale, 1.4, 46);
       ctx.strokeStyle = h > 0.75 ? 'rgba(96,138,62,0.9)' : 'rgba(64,112,52,0.9)';
       ctx.lineWidth = Math.max(0.8, s * 0.16);
       for (const lean of [-0.35, 0, 0.35]) {
@@ -1333,7 +1497,7 @@ function drawRiver(ctx, plane, time) {
       const a = riverBankPoint(plane, z, side * (riverHalfWidth(z) + extra));
       const b = riverBankPoint(plane, z + 260, side * (riverHalfWidth(z + 260) + extra));
       if (!a || !b) continue;
-      ctx.lineWidth = Math.max(0.8, 7 * a.scale);
+      ctx.lineWidth = clamp(7 * a.scale, 0.8, 5);
       ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
     }
   }
@@ -1344,8 +1508,8 @@ function drawRiver(ctx, plane, time) {
     const h = hash01(z * 0.031);
     if (h < 0.35) continue;
     const p = riverBankPoint(plane, z, (h - 0.5) * riverHalfWidth(z) * 1.1);
-    if (!p) continue;
-    const r = Math.max(1.2, 26 * p.scale);
+    if (!p || p.dzFt < 460) continue;
+    const r = clamp(26 * p.scale, 1.2, 34);
     ctx.fillStyle = 'rgba(240,250,255,0.75)';
     ctx.beginPath(); ctx.ellipse(p.x, p.y + r * 0.3, r * 1.5, r * 0.42, 0, 0, 6.29); ctx.fill();
     ctx.fillStyle = '#7c858e';
@@ -1372,8 +1536,8 @@ function drawTributaries(ctx, plane) {
       const x = riverX(trib.zJoin) + trib.side * (1 - t) * 2400
         + Math.sin(t * 9 + trib.side) * 130 * (1 - t);
       const hw = 6 + t * t * 34;
-      const l = project(plane, z, x - hw, 0);
-      const r = project(plane, z, x + hw, 0);
+      const l = projectGround(plane, z, x - hw, 0);
+      const r = projectGround(plane, z, x + hw, 0);
       if (l && r) { left.push(l); right.push(r); }
     }
     if (left.length < 2) continue;
@@ -1403,25 +1567,25 @@ function drawOxbow(ctx, plane) {
     const t = a / 20 * Math.PI * 1.5 + 0.6;
     const x = cx + Math.cos(t) * 430;
     const z = zc + Math.sin(t) * 330;
-    const p = project(plane, z, x, 0);
+    const p = projectGround(plane, z, x, 0);
     if (p) pts.push(p);
   }
   if (pts.length < 3) return;
   ctx.lineCap = 'round';
   ctx.strokeStyle = 'rgba(219,202,160,0.9)';
-  ctx.lineWidth = Math.max(2, 130 * (pts[10]?.scale || 0.02));
+  ctx.lineWidth = clamp(130 * (pts[10]?.scale || 0.02), 2, 90);
   ctx.beginPath();
   ctx.moveTo(pts[0].x, pts[0].y);
   for (const p of pts) ctx.lineTo(p.x, p.y);
   ctx.stroke();
   ctx.strokeStyle = 'rgba(46,110,152,0.95)';
-  ctx.lineWidth = Math.max(1.6, 96 * (pts[10]?.scale || 0.02));
+  ctx.lineWidth = clamp(96 * (pts[10]?.scale || 0.02), 1.6, 68);
   ctx.beginPath();
   ctx.moveTo(pts[0].x, pts[0].y);
   for (const p of pts) ctx.lineTo(p.x, p.y);
   ctx.stroke();
   ctx.strokeStyle = 'rgba(200,232,248,0.5)';
-  ctx.lineWidth = Math.max(1, 26 * (pts[10]?.scale || 0.02));
+  ctx.lineWidth = clamp(26 * (pts[10]?.scale || 0.02), 1, 22);
   ctx.beginPath();
   ctx.moveTo(pts[2].x, pts[2].y);
   for (const p of pts.slice(2, 14)) ctx.lineTo(p.x, p.y);
@@ -1448,6 +1612,10 @@ function drawOneBridge(ctx, plane, z) {
   const c = project(plane, z + 42, cx + hw, 26);
   const d = project(plane, z + 42, cx - hw, 26);
   if (!a || !b || !c || !d) return;
+  const bridgeAlpha = nearAlpha(a, 1500, 420);
+  if (bridgeAlpha <= 0.02) return;
+  ctx.save();
+  ctx.globalAlpha = bridgeAlpha;
   // Shadow on the water, offset downstream.
   ctx.fillStyle = 'rgba(20,50,70,0.35)';
   ctx.beginPath();
@@ -1569,6 +1737,7 @@ function drawOneBridge(ctx, plane, z) {
       ctx.stroke();
     }
   }
+  ctx.restore();
 }
 
 
@@ -1582,10 +1751,12 @@ function drawValleyRoad(ctx, plane) {
   };
   const ribbon = (halfFt) => {
     const left = [], right = [];
-    for (let z = Math.floor((plane.z - 300) / 180) * 180; z < plane.z + 16000; z += 180) {
-      const l = project(plane, z, roadX(z) - halfFt, 0);
-      const r = project(plane, z, roadX(z) + halfFt, 0);
+    let z = Math.max(Math.floor((plane.z - 300) / 180) * 180, plane.z + NEAR_M);
+    while (z < plane.z + 16000) {
+      const l = projectGround(plane, z, roadX(z) - halfFt, 0);
+      const r = projectGround(plane, z, roadX(z) + halfFt, 0);
       if (l && r) { left.push(l); right.push(r); }
+      z += z - plane.z < 500 ? 36 : z - plane.z < 1800 ? 90 : 180;
     }
     if (left.length < 2) return;
     ctx.beginPath();
@@ -1612,7 +1783,7 @@ function drawValleyRoad(ctx, plane) {
       if (!p) { pen = false; continue; }
       if (pen) ctx.lineTo(p.x, p.y); else ctx.moveTo(p.x, p.y);
       pen = true;
-      ctx.lineWidth = Math.max(0.7, 6 * p.scale);
+      ctx.lineWidth = clamp(6 * p.scale, 0.7, 5);
     }
     ctx.stroke();
   }
@@ -1622,7 +1793,7 @@ function drawValleyRoad(ctx, plane) {
     const a = project(plane, z, roadX(z), 0);
     const b = project(plane, z + 140, roadX(z + 140), 0);
     if (!a || !b) continue;
-    ctx.lineWidth = Math.max(0.7, 7 * a.scale);
+    ctx.lineWidth = clamp(7 * a.scale, 0.7, 6);
     ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
   }
   for (let i = 0; i < 26; i++) {
@@ -1631,7 +1802,7 @@ function drawValleyRoad(ctx, plane) {
     if (!p || p.dzFt > 15000) continue;
     ctx.fillStyle = i % 3 ? 'rgba(30,36,44,0.30)' : 'rgba(160,168,176,0.28)';
     ctx.beginPath();
-    ctx.ellipse(p.x, p.y, Math.max(1.5, 42 * p.scale), Math.max(0.8, 16 * p.scale), 0, 0, 6.29);
+    ctx.ellipse(p.x, p.y, clamp(42 * p.scale, 1.5, 46), clamp(16 * p.scale, 0.8, 18), 0, 0, 6.29);
     ctx.fill();
   }
   ctx.strokeStyle = 'rgba(24,30,38,0.5)';
@@ -1662,7 +1833,7 @@ function drawValleyRoad(ctx, plane) {
       if (!p) { pen = false; continue; }
       if (pen) ctx.lineTo(p.x, p.y); else ctx.moveTo(p.x, p.y);
       pen = true;
-      ctx.lineWidth = Math.max(0.8, wFt * p.scale);
+      ctx.lineWidth = clamp(wFt * p.scale, 0.8, 7);
     }
     ctx.stroke();
   }
@@ -1673,7 +1844,7 @@ function drawValleyRoad(ctx, plane) {
   for (let z = Math.floor(plane.z / 520) * 520; z < plane.z + 12000; z += 520) {
     const base = project(plane, z, roadX(z) + 78, 0);
     const top = project(plane, z, roadX(z) + 78, 150);
-    if (!base || !top) { prevTop = null; continue; }
+    if (!base || !top || base.dzFt < 520) { prevTop = null; continue; }
     // Tapered pole with a sunlit edge, crossarm braces, glass
     // insulators and a transformer can on every fourth pole.
     ctx.strokeStyle = 'rgba(70,56,40,0.95)';
@@ -1762,7 +1933,7 @@ function drawSettlements(ctx, plane) {
       for (let fz = site.z - 620; fz <= site.z + 620; fz += 124) {
         const fp = project(plane, fz, site.x + fx, 0);
         const ft = project(plane, fz, site.x + fx, 42);
-        if (!fp || !ft) { prev = null; continue; }
+        if (!fp || !ft || fp.dzFt < 560) { prev = null; continue; }
         // Weathered posts: shaded flank, sunlit edge, pointed cap;
         // stouter corner posts where the fence turns.
         const corner = Math.abs(fz - (site.z - 620)) < 1 || Math.abs(fz - (site.z + 620)) < 1;
@@ -1796,8 +1967,8 @@ function drawSettlements(ctx, plane) {
     // Village life: a tractor by the barn, washing on a line, a
     // well with a little roof, and woodpiles against the fences.
     const tp = project(plane, site.z - 180, site.x + 300, 0);
-    if (tp && tp.scale > 0.014) {
-      const s3 = Math.max(4, 210 * tp.scale);
+    if (tp && tp.scale > 0.014 && tp.dzFt > 620) {
+      const s3 = clamp(210 * tp.scale, 4, 150);
       ctx.fillStyle = 'rgba(30,50,30,0.32)';
       ctx.beginPath(); ctx.ellipse(tp.x + s3 * 0.1, tp.y, s3 * 0.55, s3 * 0.1, 0, 0, 6.29); ctx.fill();
       ctx.fillStyle = '#3f7a34';
@@ -1816,8 +1987,8 @@ function drawSettlements(ctx, plane) {
       ctx.beginPath(); ctx.moveTo(tp.x + s3 * 0.16, tp.y - s3 * 0.34); ctx.lineTo(tp.x + s3 * 0.16, tp.y - s3 * 0.62); ctx.stroke();
     }
     const wp2 = project(plane, site.z + 260, site.x + 140, 0);
-    if (wp2 && wp2.scale > 0.014) {
-      const s4 = Math.max(3, 120 * wp2.scale);
+    if (wp2 && wp2.scale > 0.014 && wp2.dzFt > 620) {
+      const s4 = clamp(120 * wp2.scale, 3, 95);
       ctx.fillStyle = '#8d8a80';
       ctx.fillRect(wp2.x - s4 * 0.3, wp2.y - s4 * 0.42, s4 * 0.6, s4 * 0.42);
       ctx.fillStyle = '#a8a49a';
@@ -1846,7 +2017,7 @@ function drawSettlements(ctx, plane) {
     // Washing line between two poles, shirts billowing west.
     const wl0 = project(plane, site.z - 420, site.x - 240, 86);
     const wl1 = project(plane, site.z - 420, site.x + 60, 86);
-    if (wl0 && wl1 && wl0.scale > 0.014) {
+    if (wl0 && wl1 && wl0.scale > 0.014 && wl0.dzFt > 620) {
       ctx.strokeStyle = 'rgba(240,244,248,0.85)';
       ctx.lineWidth = Math.max(0.7, 3.5 * wl0.scale);
       ctx.beginPath();
@@ -1871,8 +2042,8 @@ function drawSettlements(ctx, plane) {
       drawHouse(ctx, plane, site.z + 120, site.x - 260, 1.5, 99, site); // church
       // Silo beside the village.
       const p = project(plane, site.z - 320, site.x + 420, 0);
-      if (p) {
-        const w = Math.max(2, 62 * p.scale), h = Math.max(4, 300 * p.scale);
+      if (p && p.dzFt > 620) {
+        const w = clamp(62 * p.scale, 2, 70), h = clamp(300 * p.scale, 4, 320);
         ctx.fillStyle = 'rgba(30,50,30,0.3)';
         ctx.beginPath(); ctx.ellipse(p.x + w * 0.4, p.y, w * 0.9, w * 0.22, 0, 0, 6.29); ctx.fill();
         ctx.fillStyle = '#cfd6da';
@@ -1929,12 +2100,16 @@ function drawHouse(ctx, plane, z, x, scaleMul, i, site) {
   if (nearWater(x, z, 220)) return; // never build in the floodplain
   const p = project(plane, z, x, 0);
   if (!p) return;
+  const houseAlpha = nearAlpha(p, 1900, 520);
+  if (houseAlpha <= 0.02) return;
+  ctx.save();
+  ctx.globalAlpha = houseAlpha;
   // Garden plot behind the house: striped vegetable rows and a
   // pale path to the door, grounding the building in its yard.
-  const g0 = project(plane, z - 90, x - 130 * scaleMul, 0);
-  const g1 = project(plane, z - 90, x + 130 * scaleMul, 0);
-  const g2 = project(plane, z + 150, x + 130 * scaleMul, 0);
-  const g3 = project(plane, z + 150, x - 130 * scaleMul, 0);
+  const g0 = projectGround(plane, z - 90, x - 130 * scaleMul, 0);
+  const g1 = projectGround(plane, z - 90, x + 130 * scaleMul, 0);
+  const g2 = projectGround(plane, z + 150, x + 130 * scaleMul, 0);
+  const g3 = projectGround(plane, z + 150, x - 130 * scaleMul, 0);
   if (g0 && g1 && g2 && g3) {
     ctx.fillStyle = i % 2 ? 'rgba(96,140,66,0.85)' : 'rgba(122,158,78,0.85)';
     ctx.beginPath();
@@ -1949,7 +2124,7 @@ function drawHouse(ctx, plane, z, x, scaleMul, i, site) {
       ctx.stroke();
     }
   }
-  const w = Math.max(2.5, 150 * scaleMul * p.scale);
+  const w = clamp(150 * scaleMul * p.scale, 2.5, 230);
   const wallH = w * 0.52;
   const roofH = w * 0.42;
   const barn = i === 2;
@@ -2160,21 +2335,26 @@ function drawHouse(ctx, plane, z, x, scaleMul, i, site) {
     }
   }
   void site;
+  ctx.restore();
 }
 
 
 function drawRunway(ctx, plane, world) {
   const { runway } = world;
-  const a = project(plane, runway.z, runway.x - runway.width / 2, 0);
-  const b = project(plane, runway.z, runway.x + runway.width / 2, 0);
-  const c = project(plane, runway.z + runway.length, runway.x + runway.width / 2, 0);
-  const d = project(plane, runway.z + runway.length, runway.x - runway.width / 2, 0);
+  // Clip, don't drop: over the threshold / on rollout the near edge
+  // is behind the camera and the strip must still fill the foreground.
+  const a = projectGround(plane, runway.z, runway.x - runway.width / 2, 0);
+  const b = projectGround(plane, runway.z, runway.x + runway.width / 2, 0);
+  const c = projectGround(plane, runway.z + runway.length, runway.x + runway.width / 2, 0);
+  const d = projectGround(plane, runway.z + runway.length, runway.x - runway.width / 2, 0);
   if (!a || !b || !c || !d) return;
+  if (plane.z > runway.z + runway.length + 700) return;
   // Airfield groundworks first, under the strip: mown grass stripes,
   // a taxiway to an apron with a hangar, and a windsock.
   const quad = (z0, x0, z1, x1, fill) => {
-    const p = [project(plane, z0, x0, 0), project(plane, z0, x1, 0),
-      project(plane, z1, x1, 0), project(plane, z1, x0, 0)];
+    if (z1 < plane.z + NEAR_M) return; // wholly behind the camera
+    const p = [projectGround(plane, z0, x0, 0), projectGround(plane, z0, x1, 0),
+      projectGround(plane, z1, x1, 0), projectGround(plane, z1, x0, 0)];
     if (p.some((q) => !q)) return;
     ctx.fillStyle = fill;
     ctx.beginPath();
@@ -2191,7 +2371,8 @@ function drawRunway(ctx, plane, world) {
   for (let i = 0; i < 7; i++) {
     const cp = project(plane, runway.z + 420 + i * 260, runway.x - 620, 0);
     if (!cp) continue;
-    const cw = Math.max(1.6, 30 * cp.scale), ch = cw * 1.5;
+    if (cp.dzFt < 500) continue;
+    const cw = clamp(30 * cp.scale, 1.6, 34), ch = cw * 1.5;
     ctx.fillStyle = 'rgba(30,50,30,0.3)';
     ctx.beginPath(); ctx.ellipse(cp.x + cw * 0.4, cp.y, cw * 0.8, cw * 0.2, 0, 0, 6.29); ctx.fill();
     // Cone with a square rubber base, shaded flank, reflective
@@ -2239,7 +2420,7 @@ function drawRunway(ctx, plane, world) {
     const m = project(plane, z + 92, runway.x, 0);
     const r = project(plane, z, runway.x + 118, 0);
     if (!l || !m || !r) continue;
-    ctx.lineWidth = Math.max(1.2, 15 * l.scale);
+    ctx.lineWidth = clamp(15 * l.scale, 1.2, 13);
     ctx.beginPath(); ctx.moveTo(l.x, l.y); ctx.lineTo(m.x, m.y); ctx.lineTo(r.x, r.y); ctx.stroke();
   }
   ctx.lineCap = 'butt';
@@ -2316,7 +2497,7 @@ function drawRunway(ctx, plane, world) {
   // Hangar: arched roof, big doors, a parked taildragger silhouette.
   const hp = project(plane, runway.z + 1650, runway.x + 1420, 0);
   if (hp) {
-    const w = Math.max(4, 520 * hp.scale), h = Math.max(3, 230 * hp.scale);
+    const w = clamp(520 * hp.scale, 4, 430), h = clamp(230 * hp.scale, 3, 200);
     ctx.fillStyle = 'rgba(30,50,30,0.3)';
     ctx.beginPath(); ctx.ellipse(hp.x + w * 0.2, hp.y, w * 0.62, w * 0.1, 0, 0, 6.29); ctx.fill();
     ctx.fillStyle = '#b9c2c9';
@@ -2434,7 +2615,7 @@ function drawRunway(ctx, plane, world) {
   // Windsock on its pole beside the threshold, streaming with gusts.
   const wp = project(plane, runway.z + 260, runway.x - runway.width / 2 - 330, 0);
   if (wp) {
-    const poleH = Math.max(4, 190 * wp.scale);
+    const poleH = clamp(190 * wp.scale, 4, 190);
     // Segmented pole with guy wires, a swivel frame and a striped
     // circular marker at the base.
     ctx.strokeStyle = 'rgba(90,100,110,0.75)';
@@ -2530,7 +2711,7 @@ function drawRunway(ctx, plane, world) {
     const px = runway.x + (hash01(i * 9.1) - 0.5) * runway.width * 0.96;
     const p = project(plane, pz, px, 0);
     if (!p || p.dzFt > 16000) continue;
-    const s = Math.max(0.7, 9 * p.scale);
+    const s = clamp(9 * p.scale, 0.7, 11);
     ctx.fillStyle = hash01(i * 5.3) > 0.5
       ? 'rgba(205,214,224,0.30)' : 'rgba(12,16,22,0.34)';
     ctx.fillRect(p.x, p.y, s, s * 0.55);
@@ -2608,13 +2789,13 @@ function drawRunway(ctx, plane, world) {
     const p = project(plane, pz, px, 0);
     if (!p) continue;
     ctx.fillStyle = 'rgba(52,58,66,0.35)';
-    ctx.fillRect(p.x, p.y, Math.max(0.8, 12 * p.scale), Math.max(0.6, 7 * p.scale));
+    ctx.fillRect(p.x, p.y, clamp(12 * p.scale, 0.8, 14), clamp(7 * p.scale, 0.6, 9));
   }
   // Edge lights on short posts with a warm halo, amber over the last
   // stretch, green threshold bar and red runway-end bar.
   const lamp = (p, colour, rFt = 17) => {
     if (!p) return;
-    const r = Math.max(1.6, rFt * p.scale);
+    const r = clamp(rFt * p.scale, 1.6, 17);
     const halo = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r * 3.4);
     halo.addColorStop(0, colour);
     halo.addColorStop(1, 'rgba(255,233,168,0)');
@@ -2684,7 +2865,8 @@ function drawRunway(ctx, plane, world) {
     const sz = runway.z + 500 + i * 500;
     const p = project(plane, sz, runway.x - runway.width / 2 - 105, 26);
     if (!p) continue;
-    const w = Math.max(7, 86 * p.scale), h = Math.max(5, 58 * p.scale);
+    if (p.dzFt < 520) continue;
+    const w = clamp(86 * p.scale, 7, 92), h = clamp(58 * p.scale, 5, 64);
     ctx.fillStyle = '#14181e';
     ctx.fillRect(p.x - w / 2, p.y - h / 2, w, h);
     ctx.strokeStyle = 'rgba(246,205,70,0.85)';
@@ -2791,8 +2973,8 @@ function drawClouds(ctx, { plane, world, time }, foreground) {
       + Math.sin(time * 0.013 + cloud.seed * 0.7) * 140;
     const p = project(plane, cloud.z, cloud.x + drift, cloud.y);
     if (!p || p.dzFt > 46000) continue;
-    const w = 1180 * cloud.scale * p.scale;
-    if (w < 7 || p.x < -w * 1.7 || p.x > VIEW.width + w * 1.7) continue;
+    const w = Math.min(1180 * cloud.scale * p.scale, 760);
+    if (w < 7 || p.dzFt < 2600 || p.x < -w * 1.7 || p.x > VIEW.width + w * 1.7) continue;
     if (Math.hypot(p.x - sunX, p.y - sunY) < w * 0.85 + 70) continue;
     // Aerial perspective: far banks melt toward the horizon haze.
     ctx.save();
@@ -2813,8 +2995,8 @@ function drawCloudShadows(ctx, { plane, world, time }) {
     const drift = Math.sin(time * 0.05 + cloud.seed) * 60
       + Math.sin(time * 0.013 + cloud.seed * 0.7) * 140;
     const p = project(plane, cloud.z + 650, cloud.x + drift - 1150, 0);
-    if (!p || p.dzFt > 30000) continue;
-    const r = 1250 * cloud.scale * p.scale;
+    if (!p || p.dzFt > 30000 || p.dzFt < 900) continue;
+    const r = Math.min(1250 * cloud.scale * p.scale, 620);
     if (r < 8) continue;
     const strength = clamp(0.36 - p.dzFt / 60000, 0.12, 0.33);
     for (let i = 0; i < cloud.puff; i++) {
@@ -2855,26 +3037,30 @@ function drawRing(ctx, { plane, world, time }, ring) {
     : ring.state === 'missed' ? 'rgba(160,170,180,0.5)'
     : isNext ? COLOURS.ringNext : COLOURS.ring;
   ctx.save();
+  // Fade as the gate reaches the camera: a 150 ft ring at the near
+  // plane otherwise becomes a screen-filling band that pops out.
+  ctx.globalAlpha = nearAlpha(p, 850, 190);
+  if (ctx.globalAlpha <= 0.02) { ctx.restore(); return; }
   if (isNext) {
     ctx.shadowColor = colour;
     ctx.shadowBlur = 18 + Math.sin(time * 5) * 7;
   }
   ctx.strokeStyle = colour;
-  ctx.lineWidth = Math.max(2, 17 * p.scale);
+  ctx.lineWidth = clamp(17 * p.scale, 2, 26);
   ctx.beginPath(); ctx.arc(p.x, p.y, radius, 0, 6.29); ctx.stroke();
   ctx.shadowBlur = 0;
   ctx.strokeStyle = 'rgba(255,255,255,0.75)';
-  ctx.lineWidth = Math.max(1, 4 * p.scale);
+  ctx.lineWidth = clamp(4 * p.scale, 1, 7);
   ctx.beginPath(); ctx.arc(p.x, p.y, radius, 0, 6.29); ctx.stroke();
   // Inner guide ring and tick marks: the centre-bonus zone is visible,
   // and the gate reads as built hardware, not a halo.
   ctx.strokeStyle = isNext ? 'rgba(255,240,190,0.55)' : 'rgba(255,255,255,0.28)';
-  ctx.lineWidth = Math.max(1, 3 * p.scale);
-  ctx.setLineDash([Math.max(3, 26 * p.scale), Math.max(3, 18 * p.scale)]);
+  ctx.lineWidth = clamp(3 * p.scale, 1, 6);
+  ctx.setLineDash([clamp(26 * p.scale, 3, 42), clamp(18 * p.scale, 3, 30)]);
   ctx.beginPath(); ctx.arc(p.x, p.y, radius * 0.55, time * 0.4, time * 0.4 + 6.29); ctx.stroke();
   ctx.setLineDash([]);
   ctx.strokeStyle = colour;
-  ctx.lineWidth = Math.max(1.4, 7 * p.scale);
+  ctx.lineWidth = clamp(7 * p.scale, 1.4, 12);
   for (let i = 0; i < 12; i++) {
     const a = i / 12 * 6.283;
     ctx.beginPath();
@@ -2886,7 +3072,7 @@ function drawRing(ctx, { plane, world, time }, ring) {
   for (const a of [0.78, 2.36, 3.92, 5.5]) {
     const fx = p.x + Math.cos(a) * radius, fy = p.y + Math.sin(a) * radius;
     ctx.fillStyle = colour;
-    const s = Math.max(2, 26 * p.scale);
+    const s = clamp(26 * p.scale, 2, 40);
     const wave = Math.sin(time * 7 + a * 3) * s * 0.14;
     ctx.beginPath();
     ctx.moveTo(fx, fy); ctx.lineTo(fx + s, fy + s * 0.32 + wave); ctx.lineTo(fx, fy + s * 0.64);
@@ -2913,7 +3099,11 @@ function drawObstacle(ctx, { plane, time }, obstacle) {
     const base = project(plane, obstacle.z, obstacle.x, 0);
     const top = project(plane, obstacle.z, obstacle.x, obstacle.height);
     if (!base || !top) return;
-    const w = Math.max(2, 120 * base.scale);
+    const towerAlpha = nearAlpha(base, 1800, 480);
+    if (towerAlpha <= 0.02) return;
+    ctx.save();
+    ctx.globalAlpha = towerAlpha;
+    const w = clamp(120 * base.scale, 2, 150);
     // Gravel compound, fence line and the mast's long morning shadow.
     ctx.fillStyle = 'rgba(196,182,150,0.75)';
     ctx.beginPath(); ctx.ellipse(base.x, base.y, w * 3.1, w * 0.62, 0, 0, 6.29); ctx.fill();
@@ -3109,6 +3299,7 @@ function drawObstacle(ctx, { plane, time }, obstacle) {
       ctx.fillStyle = '#ffe2de';
       ctx.beginPath(); ctx.arc(top.x - br * 0.3, top.y - 4 - br * 0.3, br * 0.35, 0, 6.29); ctx.fill();
     }
+    ctx.restore();
     return;
   }
   // Balloon: striped envelope, rigging and basket, drifting on the wind.
@@ -3118,8 +3309,12 @@ function drawObstacle(ctx, { plane, time }, obstacle) {
   const sway = Math.sin(time * 0.045 + obstacle.z * 0.01) * 150 * Math.sign(obstacle.drift || 1);
   const p = project(plane, obstacle.z, obstacle.x + sway, obstacle.y + bob);
   if (!p) return;
-  const r = obstacle.radius * p.scale;
-  if (r < 3) return;
+  const balloonAlpha = nearAlpha(p, 1500, 420);
+  if (balloonAlpha <= 0.02) return;
+  ctx.save();
+  ctx.globalAlpha = balloonAlpha;
+  const r = Math.min(obstacle.radius * p.scale, 260);
+  if (r < 3) { ctx.restore(); return; }
   // Balloon's shadow sliding over the fields below, offset from the sun.
   const shadow = project(plane, obstacle.z + 260,
     obstacle.x + sway - 420, 0);
@@ -3268,6 +3463,7 @@ function drawObstacle(ctx, { plane, time }, obstacle) {
     ctx.ellipse(p.x + side * r * 0.25, p.y + r * 1.42, r * 0.06, r * 0.1, side * 0.25, 0, 6.29);
     ctx.fill();
   }
+  ctx.restore();
 }
 
 function drawBirds(ctx, { plane, world, time }) {
@@ -3319,11 +3515,12 @@ function drawAircraftShadow(ctx, { plane }) {
   if (plane.y > 2600) return;
   const p = project(plane, plane.z + 260, plane.x, 0);
   if (!p) return;
-  const fade = clamp(1 - plane.y / 2600, 0, 0.5);
+  const fade = clamp(1 - plane.y / 2600, 0, 0.55);
+  const size = clamp(150 - plane.y * 0.035, 58, 150);
   ctx.fillStyle = `rgba(20,40,25,${fade})`;
   ctx.beginPath();
-  ctx.ellipse(p.x, p.y, 95, 17, 0, 0, 6.29);
-  ctx.ellipse(p.x, p.y, 26, 34, 0, 0, 6.29);
+  ctx.ellipse(p.x - size * 0.35, p.y, size, size * 0.18, 0, 0, 6.29);
+  ctx.ellipse(p.x - size * 0.35, p.y, size * 0.27, size * 0.36, 0, 0, 6.29);
   ctx.fill();
 }
 
@@ -3972,7 +4169,8 @@ export function drawAircraft(ctx, { plane, time }) {
 
 // Cockpit view (C key): nose, coaming and a lit instrument panel with
 // round dials, so the second camera still shows a flown aircraft.
-function drawCockpit(ctx, { plane }) {
+function drawCockpit(ctx, state) {
+  const { plane, world } = state;
   const w = VIEW.width, h = VIEW.height;
   ctx.fillStyle = '#22303e';
   ctx.beginPath();
@@ -4011,4 +4209,294 @@ function drawCockpit(ctx, { plane }) {
     ctx.fillStyle = '#e8dcc0'; ctx.font = '700 13px system-ui, sans-serif';
     ctx.textAlign = 'center'; ctx.fillText(label, x, y + 30);
   }
+  // GPS moving-map in the centre stack: valley, rings, runway, aircraft.
+  const gx = w / 2 - 86, gy = h - 168, gw = 172, gh = 132;
+  ctx.fillStyle = '#0a141f';
+  ctx.beginPath(); ctx.roundRect(gx - 8, gy - 8, gw + 16, gh + 16, 12); ctx.fill();
+  ctx.strokeStyle = '#c8a24a'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.save();
+  ctx.beginPath(); ctx.roundRect(gx, gy, gw, gh, 8); ctx.clip();
+  ctx.fillStyle = '#17351f'; ctx.fillRect(gx, gy, gw, gh);
+  ctx.strokeStyle = 'rgba(120,220,150,0.35)'; ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) {
+    ctx.beginPath(); ctx.moveTo(gx + gw * i / 4, gy); ctx.lineTo(gx + gw * i / 4, gy + gh); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(gx, gy + gh * i / 4); ctx.lineTo(gx + gw, gy + gh * i / 4); ctx.stroke();
+  }
+  const mpx = (wx) => gx + gw / 2 + clamp(wx / 3200, -1, 1) * gw * 0.42;
+  const mpy = (wz) => gy + gh - clamp(wz / 15000, 0, 1) * (gh - 10) - 5;
+  ctx.strokeStyle = '#57b6e8'; ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  for (let z = 0; z <= 15000; z += 900) {
+    const rx = mpx(-1500 + Math.sin(z / 2100) * 520 - Math.max(0, z - 11800) * 0.22);
+    if (z === 0) ctx.moveTo(rx, mpy(z)); else ctx.lineTo(rx, mpy(z));
+  }
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,190,80,0.9)'; ctx.lineWidth = 1.6; ctx.setLineDash([4, 3]);
+  ctx.beginPath(); ctx.moveTo(mpx(0), mpy(0));
+  if (world) {
+    for (const r of world.rings) ctx.lineTo(mpx(r.x), mpy(r.z));
+    ctx.lineTo(mpx(world.runway.x ?? 0), mpy(world.runway.z));
+  }
+  ctx.stroke(); ctx.setLineDash([]);
+  if (world) {
+    for (const r of world.rings) {
+      ctx.strokeStyle = r.state === 'threaded' ? '#57d977' : '#ffd23e'; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.arc(mpx(r.x), mpy(r.z), 3.6, 0, 6.29); ctx.stroke();
+    }
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(mpx(world.runway.x ?? 0) - 2, mpy(world.runway.z) - 7, 4, 11);
+  }
+  ctx.save(); ctx.translate(mpx(plane.x), mpy(plane.z));
+  ctx.rotate((plane.heading - 90) * Math.PI / 180);
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.moveTo(8, 0); ctx.lineTo(-6, -4.5); ctx.lineTo(-3, 0); ctx.lineTo(-6, 4.5);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#9fe8a8'; ctx.font = '800 11px system-ui, sans-serif';
+  ctx.textAlign = 'left'; ctx.fillText('GPS · VALLEY', gx + 7, gy + 15);
+  ctx.restore();
+  // Annunciator strip: real warnings, lit only when true.
+  const lamps = [
+    ['STALL', plane.stalled, '#ff5a4e'],
+    [state.bingo ? 'BINGO' : 'LOW FUEL', state.bingo || plane.fuel < 18,
+      state.bingo ? '#ff5a4e' : '#ffcf3f'],
+    ['ENG TEMP', (plane.engineTemp ?? 0) > 112, '#ff8a3d'],
+    ['PAPI', plane.y < 900, '#ffd23e'],
+  ];
+  lamps.forEach(([label, on, colour], i) => {
+    const lx = w / 2 - 330 + i * 92, ly = h - 188;
+    ctx.fillStyle = on ? colour : 'rgba(30,44,58,0.9)';
+    ctx.beginPath(); ctx.roundRect(lx, ly, 82, 24, 6); ctx.fill();
+    ctx.fillStyle = on ? '#14202e' : 'rgba(200,220,238,0.45)';
+    ctx.font = '800 12px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(label, lx + 41, ly + 16);
+  });
+  // Throttle quadrant + yoke, moving with the real controls.
+  const qx = w - 128, qy = h - 196;
+  ctx.fillStyle = '#16222e';
+  ctx.beginPath(); ctx.roundRect(qx, qy, 84, 150, 12); ctx.fill();
+  ctx.strokeStyle = 'rgba(200,220,238,0.35)'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.strokeStyle = '#8fa8ba'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(qx + 42, qy + 24); ctx.lineTo(qx + 42, qy + 118); ctx.stroke();
+  const leverY = qy + 118 - plane.throttle * 94;
+  ctx.fillStyle = '#e4572e';
+  ctx.beginPath(); ctx.arc(qx + 42, leverY, 15, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = '800 11px system-ui, sans-serif';
+  ctx.textAlign = 'center'; ctx.fillText('THR', qx + 42, qy + 142);
+  ctx.save();
+  ctx.translate(w / 2, h - 6);
+  ctx.rotate(plane.bank * Math.PI / 180 * 0.7);
+  ctx.strokeStyle = '#101a24'; ctx.lineWidth = 13; ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-118, -34); ctx.quadraticCurveTo(-60, -62, 0, -58);
+  ctx.quadraticCurveTo(60, -62, 118, -34);
+  ctx.stroke();
+  ctx.fillStyle = '#1c2c3c';
+  ctx.beginPath(); ctx.arc(0, -56, 21, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#ffd23e'; ctx.font = '900 13px system-ui, sans-serif';
+  ctx.fillText('SS', 0, -51);
+  ctx.restore();
+}
+
+// ------------------------------------------------------------------
+// Atmosphere overlay (catalog weather, drawn last): rain slanted by
+// the crosswind, lightning cells, emissive airfield lights, wildfire
+// smoke columns and a dark storm deck. Pure overlay — it reads the
+// same projection as everything else and touches no terrain maths,
+// so the low-altitude / river / parallax fixes cannot regress here.
+function glowDot(ctx, x, y, r, colour) {
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r * 4);
+  g.addColorStop(0, colour);
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x, y, r * 4, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#fffbe8';
+  ctx.beginPath(); ctx.arc(x, y, Math.max(1.2, r * 0.55), 0, 6.29); ctx.fill();
+  ctx.restore();
+}
+
+function drawStripLights(ctx, plane, strip, colour, count = 9) {
+  for (let i = 0; i <= count; i++) {
+    const z = strip.z + (strip.length * i) / count;
+    for (const side of [-1, 1]) {
+      const p = project(plane, z, strip.x + side * strip.width / 2, 6);
+      if (!p || p.x < -40 || p.x > VIEW.width + 40 || p.y > VIEW.height) continue;
+      glowDot(ctx, p.x, p.y, clamp(900 / p.dzFt, 1.4, 5), colour);
+    }
+  }
+  // Threshold greens + PAPI pair (two red, two white) at the near end.
+  const th = project(plane, strip.z, strip.x, 6);
+  if (th && th.x > -60 && th.x < VIEW.width + 60) {
+    glowDot(ctx, th.x - 14, th.y, 3.4, 'rgba(60,255,140,0.85)');
+    glowDot(ctx, th.x + 14, th.y, 3.4, 'rgba(60,255,140,0.85)');
+    const papi = ['rgba(255,70,60,0.9)', 'rgba(255,70,60,0.9)',
+      'rgba(255,250,230,0.9)', 'rgba(255,250,230,0.9)'];
+    papi.forEach((c, i) => glowDot(ctx, th.x - 52 + i * 13, th.y - 4, 2.6, c));
+  }
+}
+
+// The alternate strip itself: a plain projected quad with edge lights,
+// drawn in world space so the divert target is a place, not a marker.
+function drawAlternateStrip(ctx, state) {
+  const { plane, world } = state;
+  const strip = world?.alternate;
+  if (!strip) return;
+  const corners = [
+    projectGround(plane, strip.z, strip.x - strip.width / 2),
+    projectGround(plane, strip.z, strip.x + strip.width / 2),
+    projectGround(plane, strip.z + strip.length, strip.x + strip.width / 2),
+    projectGround(plane, strip.z + strip.length, strip.x - strip.width / 2),
+  ];
+  if (corners.some((p) => !p)) return;
+  ctx.save();
+  ctx.fillStyle = 'rgba(52,56,60,0.92)';
+  ctx.beginPath();
+  corners.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,240,200,0.75)'; ctx.lineWidth = 1.6;
+  ctx.setLineDash([7, 6]);
+  const a = projectGround(plane, strip.z, strip.x);
+  const b = projectGround(plane, strip.z + strip.length, strip.x);
+  if (a && b) { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); }
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+function drawAtmosphere(ctx, state) {
+  const { plane, world, time } = state;
+  const wx = weatherById(state.mission?.weather ?? state.light ?? 'morning');
+  const light = state.light ?? wx.sky;
+  const dark = light === 'storm' || light === 'night' || light === 'dusk';
+  ctx.save();
+
+  // Storm deck: a bruised cloud ceiling pressing on the horizon.
+  if (light === 'storm' || light === 'night') {
+    const deck = ctx.createLinearGradient(0, 0, 0, VIEW.height * 0.42);
+    deck.addColorStop(0, light === 'night' ? 'rgba(2,4,14,0.85)' : 'rgba(18,28,42,0.78)');
+    deck.addColorStop(1, 'rgba(20,30,46,0)');
+    ctx.fillStyle = deck;
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height * 0.42);
+    for (let i = 0; i < 9; i++) {
+      const cx = ((i * 271 + Math.sin(time * 0.05 + i) * 22) % (VIEW.width + 260)) - 130;
+      const cy = 26 + hash01(i * 7.3) * 92;
+      const r = 130 + hash01(i * 3.1) * 150;
+      const g = ctx.createRadialGradient(cx, cy, 8, cx, cy, r);
+      g.addColorStop(0, light === 'night' ? 'rgba(10,16,34,0.55)' : 'rgba(30,42,60,0.5)');
+      g.addColorStop(1, 'rgba(20,30,46,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.ellipse(cx, cy, r, r * 0.36, 0, 0, 6.29); ctx.fill();
+    }
+  }
+  if (light === 'night') {
+    // Stars through breaks in the deck + a cold moon.
+    ctx.fillStyle = 'rgba(230,240,255,0.8)';
+    for (let i = 0; i < 70; i++) {
+      const sx = hash01(i * 13.7) * VIEW.width;
+      const sy = hash01(i * 5.9) * VIEW.height * 0.34;
+      ctx.globalAlpha = 0.25 + hash01(i * 2.3) * 0.6;
+      ctx.fillRect(sx, sy, 1.7, 1.7);
+    }
+    ctx.globalAlpha = 1;
+    glowDot(ctx, VIEW.width * 0.82, 74, 13, 'rgba(190,214,255,0.75)');
+  }
+
+  // Wildfire: orange cores and wind-bent smoke columns at the seeded
+  // fire points, projected like any other world object.
+  if (world?.firePoints?.length && (light === 'smoke' || state.mission?.type === 'fire')) {
+    for (const fire of world.firePoints) {
+      const p = project(plane, fire.z, fire.x, 40);
+      if (!p || p.x < -160 || p.x > VIEW.width + 160) continue;
+      const s = clamp(5200 / p.dzFt, 0.25, 2.4) * fire.scale;
+      glowDot(ctx, p.x, p.y, 10 * s, 'rgba(255,110,30,0.8)');
+      glowDot(ctx, p.x + 12 * s, p.y - 4 * s, 6 * s, 'rgba(255,170,60,0.85)');
+      for (let k = 0; k < 6; k++) {
+        const t = k / 5;
+        const sx = p.x + t * (46 + (state.mission?.wind ?? 0) * 4) * s
+          + Math.sin(time * 0.7 + fire.seed + k) * 5 * s;
+        const sy = p.y - (26 + t * 150) * s;
+        const r = (17 + t * 44) * s;
+        const g = ctx.createRadialGradient(sx, sy, 2, sx, sy, r);
+        g.addColorStop(0, `rgba(38,28,24,${0.42 - t * 0.2})`);
+        g.addColorStop(1, 'rgba(38,28,24,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.ellipse(sx, sy, r, r * 0.72, 0.25, 0, 6.29); ctx.fill();
+      }
+    }
+  }
+
+  // Emissive airfield lights take over as the light fails.
+  if (dark || light === 'smoke') {
+    if (world?.runway) drawStripLights(ctx, plane, world.runway, 'rgba(255,196,90,0.8)');
+    if (world?.alternate) drawStripLights(ctx, plane, world.alternate, 'rgba(120,220,255,0.8)', 6);
+  }
+
+  // Lightning: cells flash on a seeded rhythm; a posed or triggered
+  // flash (state.lightningFlash) forces the bolt for the frame.
+  const boltCycle = Math.sin(time * 0.9) * Math.sin(time * 0.37 + 2.1);
+  const flashing = (state.lightningFlash ?? 0) > 0
+    || (wx.lightning > 0 && boltCycle > 0.965);
+  if (wx.lightning > 0 && flashing) {
+    ctx.fillStyle = 'rgba(210,226,255,0.20)';
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height * 0.6);
+    const bx = VIEW.width * (0.24 + hash01(Math.floor(time * 2) * 3.7) * 0.52);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = 'rgba(240,248,255,0.95)';
+    ctx.lineWidth = 3; ctx.lineJoin = 'round';
+    ctx.beginPath();
+    let px = bx, py = 30;
+    ctx.moveTo(px, py);
+    for (let i = 0; i < 7; i++) {
+      px += (hash01(i * 9.1 + Math.floor(time * 2)) - 0.5) * 74;
+      py += 38 + hash01(i * 4.3) * 30;
+      ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(170,200,255,0.45)'; ctx.lineWidth = 8;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Rain: streaks slanted by the crosswind, plus droplets crawling
+  // the windscreen in cockpit view.
+  if (wx.rain > 0) {
+    const slant = clamp((state.mission?.wind ?? 0) * 0.55, -14, 14);
+    ctx.strokeStyle = `rgba(205,225,245,${0.34 * wx.rain})`;
+    ctx.lineWidth = 1.3; ctx.lineCap = 'round';
+    ctx.beginPath();
+    const drops = Math.round(150 * wx.rain);
+    for (let i = 0; i < drops; i++) {
+      const seed = i * 17.77;
+      const rx = (hash01(seed) * (VIEW.width + 240)
+        + time * slant * 26) % (VIEW.width + 240) - 120;
+      const ry = (hash01(seed + 1) * VIEW.height + time * 620) % VIEW.height;
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx - slant, ry + 21);
+    }
+    ctx.stroke();
+    if (state.camera === 'cockpit') {
+      ctx.fillStyle = 'rgba(215,235,250,0.5)';
+      for (let i = 0; i < 46; i++) {
+        const dx = hash01(i * 6.1) * VIEW.width;
+        const dy = (hash01(i * 8.4) * VIEW.height * 0.62
+          + time * (14 + hash01(i) * 30)) % (VIEW.height * 0.66);
+        ctx.beginPath();
+        ctx.ellipse(dx, dy, 2.1, 3.4, slant * 0.02, 0, 6.29);
+        ctx.fill();
+      }
+    }
+  }
+
+  // Smoke haze band: visibility dies toward the horizon.
+  if (light === 'smoke') {
+    const hz = ctx.createLinearGradient(0, VIEW.height * 0.2, 0, VIEW.height * 0.72);
+    hz.addColorStop(0, 'rgba(190,110,55,0.10)');
+    hz.addColorStop(0.6, 'rgba(160,84,38,0.26)');
+    hz.addColorStop(1, 'rgba(120,60,28,0.05)');
+    ctx.fillStyle = hz;
+    ctx.fillRect(0, VIEW.height * 0.2, VIEW.width, VIEW.height * 0.52);
+  }
+  ctx.restore();
 }

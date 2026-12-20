@@ -153,12 +153,10 @@ export function drawTouch(ctx, input, mode) {
     ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.font = '700 17px system-ui, sans-serif';
     if (!joy) ctx.fillText('STEER', bx, by + 118);
   } else if (mode === 'title') {
-    pill({ x: VIEW_W / 2 - 190, y: 588, w: 380, h: 84 }, '▶  TAP TO TAKE OFF', '800 30px system-ui, sans-serif');
-    ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.font = '600 19px system-ui, sans-serif';
-    ctx.fillText('Tap a mission card to choose', VIEW_W / 2, 568);
+    pill({ x: VIEW_W / 2 - 220, y: 680, w: 440, h: 36 }, '▶  TAP TO TAKE OFF', '800 22px system-ui, sans-serif');
   } else if (mode === 'results') {
-    pill({ x: VIEW_W / 2 - 330, y: 612, w: 310, h: 76 }, '↻  FLY AGAIN', '800 27px system-ui, sans-serif');
-    pill({ x: VIEW_W / 2 + 20, y: 612, w: 310, h: 76 }, 'MISSIONS', '800 27px system-ui, sans-serif');
+    pill({ x: VIEW_W / 2 - 330, y: 640, w: 310, h: 64 }, '↻  FLY AGAIN', '800 27px system-ui, sans-serif');
+    pill({ x: VIEW_W / 2 + 20, y: 640, w: 310, h: 64 }, 'BRIEFING', '800 27px system-ui, sans-serif');
   }
   ctx.restore();
 }
