@@ -33,16 +33,16 @@ export const norm=a=>{const l=len(a)||1;return[a[0]/l,a[1]/l,a[2]/l]};
 
 // Geometry builder -------------------------------------------------------
 export class Geo{
- constructor(){this.p=[];this.c=[];this.n=[]}
+ constructor(){this.p=[];this.c=[];this.n=[];this.part=[];this.curPart=0}
  tri(a,b,c,col){const n=norm(cross(sub(b,a),sub(c,a)));
-  for(const v of[a,b,c]){this.p.push(v[0],v[1],v[2]);this.c.push(col[0],col[1],col[2]);this.n.push(n[0],n[1],n[2])}}
+  for(const v of[a,b,c]){this.p.push(v[0],v[1],v[2]);this.c.push(col[0],col[1],col[2]);this.n.push(n[0],n[1],n[2]);this.part.push(this.curPart)}}
  quad(a,b,c,d,col){this.tri(a,b,c,col);this.tri(a,c,d,col)}
  // quad with per-vertex colours (and optional smooth normals) for gradients
  quadC(a,b,c,d,cols,nors){
   const idx=[0,1,2,0,2,3],pts=[a,b,c,d];
   const fn=nors?null:norm(cross(sub(b,a),sub(c,a)));
   for(const i of idx){const v=pts[i],col=cols[i],n=nors?nors[i]:fn;
-   this.p.push(v[0],v[1],v[2]);this.c.push(col[0],col[1],col[2]);this.n.push(n[0],n[1],n[2])}}
+   this.p.push(v[0],v[1],v[2]);this.c.push(col[0],col[1],col[2]);this.n.push(n[0],n[1],n[2]);this.part.push(this.curPart)}}
  // flat annulus in XZ (foam rings around lighthouse/buoys)
  ring(x,y,z,r0,r1,col,seg=28){
   for(let j=0;j<seg;j++){const a0=j/seg*Math.PI*2,a1=(j+1)/seg*Math.PI*2;
@@ -106,20 +106,47 @@ export class Geo{
    this.quad(pt(i,j),pt(i+1,j),pt(i+1,j+1),pt(i,j+1),scalec(col,.85+.3*Math.cos(j/tube*Math.PI*2)))}
  build(gl){const mk=(arr)=>{const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(arr),gl.STATIC_DRAW);return b};
-  return{pos:mk(this.p),col:mk(this.c),nor:mk(this.n),count:this.p.length/3}}
+  return{pos:mk(this.p),col:mk(this.c),nor:mk(this.n),count:this.p.length/3,
+   part:this.part.some(v=>v!==0)?(()=>{const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(this.part),gl.STATIC_DRAW);return b})():null}}
 }
 
 const VS=`attribute vec3 aPos;attribute vec3 aCol;attribute vec3 aNor;
-uniform mat4 uMVP;uniform mat4 uModel;varying vec3 vCol;varying vec3 vNor;varying vec3 vWorld;varying vec3 vDir;
-void main(){vec4 w=uModel*vec4(aPos,1.0);vWorld=w.xyz;vCol=aCol;vDir=aPos;
-vNor=normalize(mat3(uModel[0].xyz,uModel[1].xyz,uModel[2].xyz)*aNor);
-gl_Position=uMVP*vec4(aPos,1.0);}`;
+attribute float aPart;attribute vec4 aInst;attribute vec4 aInst2;
+uniform mat4 uMVP;uniform mat4 uModel;uniform float uInstanced;uniform float uMode;uniform float uTime;
+varying vec3 vCol;varying vec3 vNor;varying vec3 vWorld;varying vec3 vDir;
+varying float vBurn;varying float vPart;
+void main(){vec3 p=aPos;vec3 n=aNor;vec3 col=aCol;float burn=0.0;
+if(uInstanced>0.5){burn=aInst2.z;float rot=aInst2.x;float kind=aInst2.w;float sc=aInst.w;
+ if(uMode>6.5&&uMode<7.5){ // instanced forest: kind>0.82 is broadleaf
+  if(kind>0.82){p.xz*=1.38;p.y*=0.76;}
+  if(aPart>0.5&&aPart<1.5){float charK=smoothstep(0.22,1.0,min(burn,1.0));
+   p.xz*=1.0-0.86*charK;p.y*=1.0-0.42*charK;} // crown burns away to a black spire
+  p.xz*=sc;p.y*=sc*(0.88+kind*0.28);
+ }else{ // flame / smoke billboards: flicker + rise encoded by seed in kind
+  float fl=1.0+sin(uTime*13.0+kind*43.0)*0.13+sin(uTime*29.0+kind*17.0)*0.07;
+  if(uMode>11.5){p*=sc;} // precipitation particle / splash / snow patch
+  else if(uMode>10.5){p.xz*=sc;p.y*=sc*2.1;} // water droplet: vertical streak
+  else{p.xz*=sc*(uMode>8.5?1.0:fl);p.y*=sc*(uMode>8.5?1.0:fl*1.12);}}
+ float ca=cos(rot),sa=sin(rot);
+ if(uMode>11.5&&kind>0.5){ // rain streak: rot is this session's single
+  // slant from vertical; rotate in the XY plane so every drop in the
+  // session shares exactly one direction (never mirrored per-drop)
+  p=vec3(p.x*ca-p.y*sa,p.x*sa+p.y*ca,p.z);
+  n=vec3(n.x*ca-n.y*sa,n.x*sa+n.y*ca,n.z);
+ }else{
+  p=vec3(p.x*ca-p.z*sa,p.y,p.x*sa+p.z*ca);
+  n=vec3(n.x*ca-n.z*sa,n.y,n.x*sa+n.z*ca);}
+ p+=aInst.xyz;col*=aInst2.y;}
+vec4 w=uModel*vec4(p,1.0);vWorld=w.xyz;vCol=col;vDir=aPos;vBurn=burn;vPart=aPart;
+vNor=normalize(mat3(uModel[0].xyz,uModel[1].xyz,uModel[2].xyz)*n);
+gl_Position=uMVP*vec4(p,1.0);}`;
 const FS=`#ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
 #else
 precision mediump float;
 #endif
 varying vec3 vCol;varying vec3 vNor;varying vec3 vWorld;varying vec3 vDir;
+varying float vBurn;varying float vPart;
 uniform vec3 uCam;uniform vec3 uSun;uniform vec3 uFog;uniform float uFogD;uniform float uAmb;
 uniform float uMode;uniform float uTime;uniform vec3 uTint;uniform vec3 uSkyA;uniform vec3 uSkyB;
 float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
@@ -138,7 +165,7 @@ void main(){
   vec3 c=mix(uSkyB,uSkyA,pow(t,0.55));
   c=mix(uFog,c,smoothstep(-0.015,0.16,dir.y));
   float sd=max(0.0,dot(normalize(vec3(dir.x,0.18,dir.z)),normalize(vec3(uSun.x,0.18,uSun.z))));
-  c+=vec3(1.0,0.72,0.42)*(pow(sd,24.0)*0.5+pow(sd,4.0)*0.13)*smoothstep(-0.02,0.1,dir.y);
+  c+=vec3(1.0,0.72,0.42)*(pow(sd,24.0)*0.5+pow(sd,4.0)*0.13)*smoothstep(-0.02,0.1,dir.y)*clamp(dot(uSkyA,vec3(.9)),0.04,1.0);
   gl_FragColor=vec4(grade(c),1.0);return;}
  vec3 N=normalize(vNor);vec3 base=vCol*uTint;
  float dif=max(dot(N,normalize(uSun)),0.0);
@@ -200,6 +227,18 @@ void main(){
    float fres=pow(1.0-max(dot(N,V),0.0),3.0);
    c+=uSkyB*fres*0.35+vec3(1.0,.9,.75)*pow(max(dot(N,H),0.0),70.0)*0.9;}
  if(uMode>1.5&&uMode<2.5)c=base*1.35; // emissive
+ float alpha=1.0;
+ if(uMode>6.5&&uMode<7.5){ // burning forest: orange crown -> charred black
+  float b=min(vBurn,1.0);float wet=step(1.5,vBurn);
+  float glow=smoothstep(0.0,0.16,b)*(1.0-smoothstep(0.5,0.95,b))*(1.0-wet);
+  if(vPart>0.5)c=mix(c,vec3(1.0,0.30,0.035)*1.7,glow*0.78);
+  float charK=smoothstep(0.42,1.0,b);
+  c=mix(c,mix(vec3(0.016,0.013,0.011),vec3(0.05,0.045,0.04),wet),max(charK,wet*.72)*0.94);}
+ if(uMode>7.5&&uMode<8.5){c=base*1.9;alpha=vBurn*(1.0-vPart*0.82);} // flame
+ if(uMode>8.5&&uMode<9.5){c=base*(0.75+0.35*dif);alpha=vBurn*0.30;} // smoke
+ if(uMode>11.5){c=base*1.3;alpha=vBurn;} // rain streak / snowflake / splash
+ else if(uMode>10.5){c=mix(vec3(.45,.72,.92),vec3(.92,.98,1.0),vPart);alpha=vBurn*.72;} // water droplets
+ else if(uMode>9.5){c=base*1.25;alpha=0.42;} // legacy falling water
  float d=distance(uCam,vWorld);
  // super-linear fog: clear nearby, fully hazed by the far ranges so the
  // terrain edge dissolves into the horizon colour instead of a seam
@@ -207,7 +246,7 @@ void main(){
  // height fog: denser in valley
  f=clamp(f*(1.18-clamp(vWorld.y/900.0,0.0,0.42)),0.0,1.0);
  c=mix(c,uFog,f);
- gl_FragColor=vec4(grade(c),1.0);}`;
+ gl_FragColor=vec4(grade(c),alpha);}`;
 
 export class Renderer{
  constructor(canvas){const gl=this.gl=canvas.getContext('webgl',{antialias:true});
@@ -218,8 +257,9 @@ export class Renderer{
   gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FS));gl.linkProgram(pr);
   if(!gl.getProgramParameter(pr,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(pr));
   gl.useProgram(pr);
-  this.loc={};for(const n of['aPos','aCol','aNor'])this.loc[n]=gl.getAttribLocation(pr,n);
-  for(const n of['uMVP','uModel','uCam','uSun','uFog','uFogD','uAmb','uMode','uTime','uTint','uSkyA','uSkyB'])
+  this.loc={};for(const n of['aPos','aCol','aNor','aPart','aInst','aInst2'])this.loc[n]=gl.getAttribLocation(pr,n);
+  this.ext=gl.getExtension('ANGLE_instanced_arrays');
+  for(const n of['uMVP','uModel','uCam','uSun','uFog','uFogD','uAmb','uMode','uTime','uTint','uSkyA','uSkyB','uInstanced'])
    this.loc[n]=gl.getUniformLocation(pr,n);
   gl.enable(gl.DEPTH_TEST);gl.enable(gl.CULL_FACE);gl.cullFace(gl.BACK);
   const sky=new Geo();sky.sphere(0,0,0,1,1,1,[1,1,1],28,14);
@@ -242,8 +282,36 @@ export class Renderer{
   const bind=(buf,loc)=>{gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.enableVertexAttribArray(loc);
    gl.vertexAttribPointer(loc,3,gl.FLOAT,false,0,0)};
   bind(mesh.pos,L.aPos);bind(mesh.col,L.aCol);bind(mesh.nor,L.aNor);
+  if(mesh.part){gl.bindBuffer(gl.ARRAY_BUFFER,mesh.part);gl.enableVertexAttribArray(L.aPart);
+   gl.vertexAttribPointer(L.aPart,1,gl.FLOAT,false,0,0);}
+  else{gl.disableVertexAttribArray(L.aPart);gl.vertexAttrib1f(L.aPart,0);}
+  gl.disableVertexAttribArray(L.aInst);gl.disableVertexAttribArray(L.aInst2);
+  gl.uniform1f(L.uInstanced,0);
   gl.uniformMatrix4fv(L.uModel,false,model);
   gl.uniformMatrix4fv(L.uMVP,false,mvpOverride||M.mul(this.vp,model));
   gl.uniform1f(L.uMode,mode);gl.uniform3fv(L.uTint,tint);
   gl.drawArrays(gl.TRIANGLES,0,mesh.count);}
+ // chunk: {inst,inst2,count} instance buffers (vec4 offset+scale,
+ // vec4 rotation+tint+burn/alpha+kind/seed). Requires ANGLE_instanced_arrays.
+ drawInstanced(mesh,chunk,mode=7,tint=[1,1,1],count=null){
+  const gl=this.gl,L=this.loc,ext=this.ext;
+  if(!ext||!chunk||chunk.count<=0)return 0;
+  const n=Math.min(chunk.count,count===null?chunk.count:count);
+  if(n<=0)return 0;
+  const bind=(buf,loc,size)=>{gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+   gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,size,gl.FLOAT,false,0,0)};
+  bind(mesh.pos,L.aPos,3);bind(mesh.col,L.aCol,3);bind(mesh.nor,L.aNor,3);
+  if(mesh.part)bind(mesh.part,L.aPart,1);
+  else{gl.disableVertexAttribArray(L.aPart);gl.vertexAttrib1f(L.aPart,0);}
+  bind(chunk.inst,L.aInst,4);ext.vertexAttribDivisorANGLE(L.aInst,1);
+  bind(chunk.inst2,L.aInst2,4);ext.vertexAttribDivisorANGLE(L.aInst2,1);
+  gl.uniform1f(L.uInstanced,1);
+  gl.uniformMatrix4fv(L.uModel,false,M.ident());
+  gl.uniformMatrix4fv(L.uMVP,false,this.vp);
+  gl.uniform1f(L.uMode,mode);gl.uniform3fv(L.uTint,tint);
+  ext.drawArraysInstancedANGLE(gl.TRIANGLES,0,mesh.count,n);
+  ext.vertexAttribDivisorANGLE(L.aInst,0);ext.vertexAttribDivisorANGLE(L.aInst2,0);
+  gl.disableVertexAttribArray(L.aInst);gl.disableVertexAttribArray(L.aInst2);
+  gl.uniform1f(L.uInstanced,0);
+  return n;}
 }

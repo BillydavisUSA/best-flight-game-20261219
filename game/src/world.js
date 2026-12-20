@@ -1,5 +1,6 @@
 // Glacier canyon world: river, terrain, forest, bridges, gates, village.
 import{Geo,hex,mixc,scalec,noise2,rng,clamp,smooth,lerp,norm}from'./gl.js';
+import{Forest}from'./forest.js';
 
 export const COURSE=10500;
 export const riverX=s=>Math.sin(s*0.00042)*260+Math.sin(s*0.00113+1.7)*110;
@@ -41,6 +42,14 @@ export const BRIDGES=[1700,5400,8600].map((s,i)=>{const scale=[1,.85,.75][i];
 export const SUPPLY=[2600,5200,7800].map((s,i)=>({s,x:riverX(s)+(i%2?230:-230),y:150+(i%2)*50,r:64}));
 export function surfaceH(x,s){const g=terrainH(x,-s);
  return Math.abs(x-riverX(s))<200?Math.max(g,4.4):g;}
+// fire station on the east (right) bank just before the first bridge,
+// in plain sight on the approach (past the bridge it hid behind the deck)
+export const FIRE_STATION={s:1500,dx:255};
+// helipad west apron of the fire station (bucket helicopter home)
+export const HELIPAD={x:riverX(1500)+205,s:1460,y:15};
+export const WORLD_COLLIDERS=[]; // {x,s,r,top,label} cylinders, filled at build
+const nearStation=(x,s)=>Math.abs(s-FIRE_STATION.s)<100&&
+ x>riverX(s)+175&&x<riverX(s)+480;
 
 const C={grass:hex('#274d28'),grass2:hex('#40682f'),forest:hex('#16331e'),meadow:hex('#4d7434'),
  rock:hex('#57544e'),rock2:hex('#7b766b'),snow:hex('#eef3f6'),sand:hex('#9b8f74'),
@@ -60,7 +69,7 @@ function terrainGeo(){
   let c=mixc(C.grass,C.meadow,n);
   c=mixc(c,C.grass2,noise2(x*0.03+4,s*0.03)*.6);          // meadow mottling
   c=mixc(c,C.dry,smooth(.6,.85,n2)*.45);                    // dry grass patches
-  c=mixc(c,C.forest,smooth(.45,.75,n2)*.8);
+  c=mixc(c,C.forest,smooth(.45,.75,n2)*.8*(1-smooth(230,360,h))); // forest tint only below treeline
   c=mixc(c,C.lush,smooth(310,200,d)*.55);                   // riparian green
   c=mixc(c,mixc(C.sand,C.gravel,n),smooth(212,176,d)*.8);   // gravel shore
   c=mixc(c,C.wet,smooth(186,163,d)*.7);                     // wet soil at waterline
@@ -127,7 +136,7 @@ function farGeo(){
  };
  const colAt=(x,s,h)=>{
   const d=Math.abs(x-riverX(s)),n=noise2(x*0.002+7,s*0.002);
-  let c=mixc(C.forest,C.grass2,n);
+  let c=mixc(C.grass,C.grass2,n);c=mixc(c,C.forest,(1-smooth(230,380,h))*.8);
   c=mixc(c,C.meadow,smooth(420,240,d)*.7);
   c=mixc(c,mixc(C.rock,C.rock2,n),smooth(300,620,h));
   c=mixc(c,C.snow,smooth(900,1350,h+n*260));
@@ -149,62 +158,82 @@ function farGeo(){
  }
  return g;
 }
-function forestGeo(){
+// Dense instanced forest on both canyon walls. Jittered grid:
+// ~6.2 m spacing in the main band (crowns 10-18 m across, so crowns
+// overlap with ~1 m or less visible gap), widening with distance /
+// altitude where fog and the terrain forest shading take over.
+export function generateCanyonTrees(){
+ const trees=[],R=rng(20261220);
+ const gateClear=(x,s,top)=>{for(const g of GATES)
+  if(Math.abs(s-g.s)<85&&Math.hypot(x-g.x,top-g.y)<95)return false;return true;};
+ for(let s=-350;s<COURSE+550;s+=6.2){
+  for(const side of[-1,1]){
+   let d=118+R()*4;
+   while(d<1520){
+    const step=d<545?6.2:d<905?11.5:d<1220?17:26;
+    const ss=s+(R()-.5)*4.6,dd=d+(R()-.5)*step*.72;
+    d+=step;
+    const x=riverX(ss)+side*dd,z=-ss,h=terrainH(x,z);
+    const treeLine=282+(noise2(ss*.0016,side*5.1)-.5)*76; // ~244-320 m, wandering
+    if(h<8||h>treeLine+42||nearStation(x,ss))continue; // NEVER on snow/rock peaks
+    // natural forest edge: the treeline centre wanders with two noise
+    // octaves and density fades across ~140 m, so fingers of trees
+    // reach toward the meadow and bays of grass cut into the forest --
+    // no straight/rectangular boundary anywhere
+    const edge=212+(noise2(ss*.0022,side*7.3)-.5)*230+(noise2(ss*.009,side*2.9)-.5)*70;
+    const edgeP=smooth(edge-105,edge+105,dd);
+    if(R()>edgeP)continue;
+    const outer=1330+(noise2(ss*.0013,side*11.1)-.5)*360;
+    if(R()>1-smooth(outer-160,outer+190,dd))continue;
+    if(R()>1-smooth(treeLine-80,treeLine+42,h))continue; // fade to bare rock/snow above treeline
+    if(noise2(ss*.00085,side*3.7+dd*.00075)<.10)continue; // small clearings
+    // bridge footprint: no tree through a deck/tower/cable
+    // bridge/village clearings with noise-warped, feathered rims
+    let clearP=1;
+    for(const b of BRIDGES){
+     const bd=Math.hypot((ss-b.s)/46,Math.max(0,dd-560)/150)
+       +(noise2(ss*.01,dd*.01)-.5)*.55;
+     clearP=Math.min(clearP,smooth(.72,1.25,bd));}
+    if(side>0){
+     const vd=Math.hypot((ss-2020)/330,(dd-445)/235)
+       +(noise2(ss*.004,dd*.004+9)-.5)*.5;
+     clearP=Math.min(clearP,smooth(.78,1.22,vd));}
+    if(R()>clearP)continue;
+    const slope=Math.abs(terrainH(x+14,z)-h)+Math.abs(terrainH(x,z+14)-h);
+    if(slope>72)continue; // no trees clinging to cliff faces
+    const scale=(.72+R()*.72)*(.62+.38*Math.min(edgeP,clearP)); // edge trees smaller
+    const top=h+30*scale;
+    if(!gateClear(x,ss,top))continue;
+    let kind=R();if(kind>.86&&h>215)kind=.5;          // broadleaf only low down
+    trees.push({x,s:ss,y:h-.6,scale,rot:R()*6.283,tint:.70+R()*.58,kind});
+   }
+  }
+ }
+ return trees;
+}
+function detailGeo(){
  const chunks=Array.from({length:7},()=>new Geo());
  const pick=s=>chunks[clamp(Math.floor((s+500)/1800),0,6)];
- let g=chunks[0];const R=rng(20261220);let placed=0,tries=0;
- while(placed<6200&&tries<70000){tries++;
-  const s=-200+R()*(COURSE+600),x=riverX(s)+(R()<.5?-1:1)*(192+Math.pow(R(),1.4)*920);
-  const z=-s,h=terrainH(x,z);
-  if(h<8||h>380)continue;
-  const slope=Math.abs(terrainH(x+18,z)-h)+Math.abs(terrainH(x,z+18)-h);
-  if(slope>26)continue;
-  g=pick(s);const sc=.42+R()*.75,col=mixc(C.pine,C.pine2,R()),kind=R();
-  // contact shadow + root flare so trees sit in the ground
-  g.cone(x,h-.2,z,8.5*sc,1.1*sc,scalec(C.forest,.62),7);
-  g.cone(x,h-.3,z,2.2*sc,2.6*sc,scalec(C.trunk,.8),6);
-  g.box(x,h+3*sc,z,1.05*sc,3.4*sc,1.05*sc,C.trunk);
-  if(kind<.14&&h<190){ // broadleaf: branched trunk, clustered canopy
-   const bc=mixc(hex('#2c5a2a'),hex('#527a30'),R());
-   g.strut([x,h+5*sc,z],[x-4*sc,h+11*sc,z+1.5*sc],.8*sc,C.trunk,5);
-   g.strut([x,h+5*sc,z],[x+4*sc,h+12*sc,z-1*sc],.8*sc,C.trunk,5);
-   g.sphere(x,h+15*sc,z,8.6*sc,7*sc,8.6*sc,bc,7,4);
-   g.sphere(x-5*sc,h+12*sc,z+2*sc,5.6*sc,4.6*sc,5.6*sc,scalec(bc,1.14),6,4);
-   g.sphere(x+5*sc,h+13*sc,z-2*sc,5.2*sc,4.4*sc,5.2*sc,scalec(bc,.88),6,4);
-   g.sphere(x,h+19.5*sc,z,5*sc,4*sc,5*sc,scalec(bc,1.22),6,4);
-  }else if(kind<.34){ // spruce: tall, narrow, drooping skirt
-   g.cone(x,h+3.4*sc,z,6.4*sc,10*sc,scalec(col,.82),7);
-   g.cone(x,h+9*sc,z,5*sc,12*sc,col,7);
-   g.cone(x,h+16*sc,z,3.6*sc,11*sc,scalec(col,1.12),6);
-   g.cone(x,h+23*sc,z,2*sc,9*sc,scalec(col,1.24),6);
-  }else{ // pine: four tiered whorls, lighter toward the crown
-   g.cone(x,h+3.6*sc,z,8*sc,9*sc,scalec(col,.78),7);
-   g.cone(x,h+8.5*sc,z,6.6*sc,10*sc,col,7);
-   g.cone(x,h+14*sc,z,5*sc,9.5*sc,scalec(col,1.1),6);
-   g.cone(x,h+19.5*sc,z,3.3*sc,8.5*sc,scalec(col,1.2),6);
-   g.cone(x,h+24.5*sc,z,1.7*sc,6*sc,scalec(col,1.3),6);
-  }
-  if(h>250)g.cone(x,h+27*sc,z,1.5*sc,3.6*sc,C.snow,6); // snow-dusted crown
-  placed++;
- }
+ let g=chunks[0];const R=rng(20261221);
  // rocks: LAND ONLY. The old placement (120 m from centre, valley floor
  // below the waterline) plus 90 in-river boulders read as rocks floating
  // in the sea. Now: >=215 m from centre, ground well above water, sunk in.
  for(let i=0;i<260;i++){const s=R()*COURSE;g=pick(s);const x=riverX(s)+(R()<.5?-1:1)*(215+R()*520),z=-s,h=terrainH(x,z);
-  if(h<10||h>380)continue;const r=2+R()*6;
-  g.sphere(x,h+r*.16,z,r,r*.7,r,mixc(C.rock,C.rock2,R()),7,5);}
+  if(h<10||h>380||nearStation(x,s))continue;const r=2+R()*6;
+  g.sphere(x,h+r*.16,z,r,r*.7,r,mixc(C.rock,C.rock2,R()),7,5);
+  WORLD_COLLIDERS.push({x,s,r:r+2,top:h+r*.9,label:'ROCK STRIKE!'});}
  // grass tufts + riparian bushes on the meadow/bank (land only, h>7)
  let tufts=0;
  for(let i=0;i<9000&&tufts<2600;i++){const s=-150+R()*(COURSE+400),
    x=riverX(s)+(R()<.5?-1:1)*(196+Math.pow(R(),1.5)*430),z=-s,h=terrainH(x,z);
-  if(h<7.5||h>110)continue;g=pick(s);
+  if(h<7.5||h>110||nearStation(x,s))continue;g=pick(s);
   const sc=.7+R()*1.1;
   g.cone(x,h-.4,z,2.4*sc,5.5*sc,mixc(C.grass2,C.lush,R()),5);
   g.cone(x+1.6*sc,h-.4,z+1.1*sc,1.7*sc,4.2*sc,mixc(C.meadow,C.dry,R()*.7),5);
   tufts++;}
  for(let i=0;i<700;i++){const s=R()*COURSE,
    x=riverX(s)+(R()<.5?-1:1)*(205+R()*420),z=-s,h=terrainH(x,z);
-  if(h<8||h>170)continue;g=pick(s);const r=3+R()*4.5;
+  if(h<8||h>170||nearStation(x,s))continue;g=pick(s);const r=3+R()*4.5;
   g.sphere(x,h+r*.32,z,r,r*.55,r,mixc(C.lush,C.pine2,R()),8,5);}
  return chunks;
 }
@@ -302,6 +331,7 @@ function propsGeo(){
  g.tube(lx,6,-ls,'y',[[9,5.4],[15,4.9]],C.red,10);
  g.tube(lx,36,-ls,'y',[[0,4.4],[5,3]],C.red,10);
  g.sphere(lx,39,-ls,2.6,2.6,2.6,C.lamp,8,6);
+ WORLD_COLLIDERS.push({x:lx,s:ls,r:9,top:44,label:'LIGHTHOUSE!'});
  // channel buoys
  for(let s=400;s<COURSE;s+=620){const x=riverX(s)+(R()-.5)*120;
   g.ring(x,4.55,-s,3,7.5,C.foam,18);
@@ -326,7 +356,7 @@ function propsGeo(){
    g.box(x,y+rh+.3,z,hw+ov,.55,.7,scalec(col,.7));
   }};
  for(let i=0;i<26;i++){const s=vs+(R()-.5)*420,x=riverX(s)+300+R()*260,z=-s,h=terrainH(x,z);
-  if(h>160)continue;const w=11+R()*12,d=11+R()*12,hh=8+R()*9,hw=w/2,hd=d/2;
+  if(h>160||nearStation(x,s))continue;const w=11+R()*12,d=11+R()*12,hh=8+R()*9,hw=w/2,hd=d/2;
   const wall=[hex('#e6ddcb'),hex('#d8c6a8'),hex('#c9d2d6'),hex('#e3c9b8')][i%4];
   const roofC=i%3?hex('#8a4a34'):hex('#5d646b'),alongZ=i%2===0;
   g.box(x,h+1,z,hw+.7,1.1,hd+.7,stone);                    // stone foundation
@@ -359,6 +389,7 @@ function propsGeo(){
   g.sphere(x+hw+3.4,h+1.6,z+hd*.5,3.4,1.9,4.6,hex('#2c5a2a'),7,4);
   for(let rI=0;rI<3;rI++)for(let cI=0;cI<4-rI;cI++)
    g.strut([x+hw+1.2,h+1.1+rI*1.7,z-hd+1+cI*2.1],[x+hw+5.4,h+1.1+rI*1.7,z-hd+1+cI*2.1],.82,C.trunk,6);
+  WORLD_COLLIDERS.push({x,s,r:Math.max(hw,hd)+3,top:h+hh+12,label:'BUILDING STRIKE!'});
  }
  // church: nave, steep roof, spire with cross, arched lit windows
  {const s=1980,x=riverX(s)+390,z=-s,h=terrainH(x,z);
@@ -377,7 +408,105 @@ function propsGeo(){
    g.box(x+side*9.35,h+18,wz,.16,4.8,1.35,winC);
    g.cone(x+side*9.35,h+22.8,wz,1.35,2.4,winC,4);}
   g.box(x,h+6,z-13.3,2.4,5,0.4,trim);                       // west door
-  g.cone(x,h+11,z-13.3,2.6,3,hex('#3f5a63'),4);}
+  g.cone(x,h+11,z-13.3,2.6,3,hex('#3f5a63'),4);
+  WORLD_COLLIDERS.push({x,s,r:17,top:h+68,label:'CHURCH TOWER!'});}
+
+ // --- fire station, east (right) bank just before the first bridge:
+ // red hall with three appliance doors, hose tower, helipad with a
+ // parked rescue helicopter and two ladder trucks on the apron.
+ {const fs=FIRE_STATION.s,cx=riverX(fs)+FIRE_STATION.dx,cz=-fs,base=15;
+  const brick=hex('#a83226'),brickD=hex('#8c2a20'),cream=hex('#f0e6d4'),
+   conc2=hex('#7d838a'),asph=hex('#33383f'),glass=hex('#1d303e'),
+   truckR=hex('#c0271c'),yel=hex('#e8c85a');
+  g.box(cx,base-3.2,cz,86,3.2,76,hex('#5d646b'));            // terraced apron skirt
+  g.box(cx,base-.6,cz,84,.7,74,conc2);                       // apron slab
+  g.box(cx-83,base+.15,cz,1.2,.16,72,yel);                   // apron edge line
+  for(let i=0;i<5;i++)g.box(cx-96-i*13,base-1.6-i*1.5,cz-8,7,.8,11,asph); // access ramp to bank
+  // main hall
+  const hx=cx+24,hz=cz-10;
+  g.box(hx,base+1,hz,36,1.2,32,stone);
+  g.box(hx,base+16,hz,34,15,30,brick);
+  g.box(hx,base+29.4,hz,34.6,1.7,30.6,cream);                // white band
+  roof(hx,base+31,hz,34,30,11,hex('#3a4148'),brick,true);
+  for(const dz of[-20,0,20]){                                // appliance doors (west face)
+   g.box(hx-34.4,base+12,hz+dz,.55,11.5,8.6,cream);
+   g.box(hx-34.9,base+12,hz+dz,.45,10.6,7.6,hex('#c8ced2'));
+   for(let k=0;k<4;k++)g.box(hx-35.4,base+5.5+k*4.6,hz+dz,.22,.5,7.6,hex('#8b9299'));
+   for(let k=-1;k<=1;k++)g.box(hx-35.4,base+20.6,hz+dz+k*4.6,.22,1.7,1.8,glass);}
+  // FIRE sign: white band + red pixel letters on the west facade
+  g.box(hx-34.7,base+26.8,hz,.4,3.4,27,cream);
+  const FONT={F:['111','100','110','100','100'],I:['111','010','010','010','111'],
+   R:['110','101','110','101','101'],E:['111','100','110','100','111']};
+  'FIRE'.split('').forEach((ch,li)=>{const z0=hz+13.5-li*7.4;
+   FONT[ch].forEach((row,ry)=>row.split('').forEach((bit,rx)=>{
+    if(bit==='1')g.box(hx-35.3,base+29.2-ry*1.18,z0-rx*1.9,.3,.52,.82,truckR);}));});
+  // flame emblem over the centre door
+  g.cone(hx-35.6,base+22.6,hz,2.5,6.5,hex('#e86a1c'),8);
+  g.cone(hx-35.7,base+23.2,hz,1.4,4.2,yel,8);
+  for(const side of[-1,1])for(let k=-2;k<=2;k++){            // lit side windows
+   g.box(hx+k*13,base+19,hz+side*30.3,2.6,3.4,.3,cream);
+   g.box(hx+k*13,base+19,hz+side*30.55,2.1,2.9,.22,winC);}
+  g.box(hx-20,base+5.5,hz+30.4,2.2,5,.4,trim);               // personnel door
+  g.strut([hx-44,base,hz+34],[hx-44,base+34,hz+34],.45,hex('#9aa2a8'),6); // flag pole
+  g.box(hx-44,base+31.5,hz+38.5,.25,2.6,4.4,truckR);
+  // hose / training tower at the north end
+  const tx=cx+52,tz=cz+42;
+  g.box(tx,base+1,tz,12,1.2,12,stone);
+  g.box(tx,base+32,tz,10.5,31,10.5,brickD);
+  for(const y of[base+18,base+36,base+54])g.box(tx,y,tz,11.1,1.5,11.1,cream);
+  for(let k=0;k<5;k++){g.box(tx-10.8,base+11+k*12,tz,.35,3.6,2.4,winC);
+   g.box(tx,base+11+k*12,tz-10.8,2.4,3.6,.35,winC);}
+  g.box(tx,base+64,tz,12.4,1.6,12.4,conc2);                  // balcony slab
+  g.cone(tx,base+65.5,tz,15.5,14,hex('#33424e'),4);          // pyramid cap
+  g.sphere(tx,base+82,tz,2.2,2.2,2.2,C.lamp,8,6);            // beacon
+  g.sphere(tx,base+82,tz,1.1,1.1,1.1,C.red,7,5);
+  // helipad + parked rescue helicopter (west apron, facing the river)
+  const px=cx-50,pz=cz+40;
+  g.tube(px,base,pz,'y',[[0,25],[.7,25]],asph,30);
+  g.ring(px,base+.85,pz,19.5,22,C.white,38);
+  g.box(px-4.5,base+.95,pz,1.5,.18,9,C.white);               // H marking
+  g.box(px+4.5,base+.95,pz,1.5,.18,9,C.white);
+  g.box(px,base+.95,pz,4.5,.18,1.5,C.white);
+  const hy=base+7.5;
+  g.sphere(px,hy,pz,11.5,5.6,5.2,truckR,12,7);               // fuselage
+  g.sphere(px-7.5,hy+.6,pz,5.6,4.7,4.5,glass,10,6);          // cockpit glass
+  g.box(px,hy-1.2,pz,11.8,1.5,5.45,cream);                   // cheatline
+  g.strut([px+9,hy+1,pz],[px+31,hy+3.4,pz],1.7,truckR,7);    // tail boom
+  g.box(px+32,hy+6.5,pz,1.1,5.4,.55,truckR);                 // tail fin
+  g.box(px+32.8,hy+6.5,pz,.35,7.5,1.1,hex('#2c3138'));       // tail rotor
+  g.box(px+32.8,hy+6.5,pz,.35,1.1,7.5,hex('#2c3138'));
+  g.box(px,hy+6.4,pz,1.4,1.6,1.4,hex('#2c3138'));            // rotor mast
+  g.box(px,hy+7.6,pz,27,.38,1.9,hex('#2c3138'));             // main rotor blades
+  g.box(px,hy+7.6,pz,1.9,.38,27,hex('#2c3138'));
+  for(const dz of[-4.6,4.6]){                                // skids
+   g.tube(px,base+1.7,pz+dz,'x',[[-11,0.55],[11,0.55]],hex('#9aa2a8'),7);
+   g.strut([px-6,base+2,pz+dz],[px-4,hy-4.4,pz+dz*.7],.5,hex('#9aa2a8'),5);
+   g.strut([px+6,base+2,pz+dz],[px+4,hy-4.4,pz+dz*.7],.5,hex('#9aa2a8'),5);}
+  // two ladder trucks in front of the appliance doors, facing west
+  const truck=(ux,uz)=>{
+   g.box(ux,base+5.2,uz,13.5,4.1,5.1,truckR);                // body
+   g.box(ux,base+5.2,uz,13.7,1.3,5.3,cream);                 // stripe
+   g.box(ux-16.5,base+4.7,uz,4.6,3.7,4.9,truckR);           // cab
+   g.box(ux-20.9,base+6,uz,.5,2.5,4.2,glass);               // windshield
+   g.box(ux-16.5,base+8.9,uz,3.6,.8,4.4,hex('#2c3138'));    // light bar
+   g.sphere(ux-16.5,base+9.8,uz-1.6,1.1,1.1,1.1,C.red,7,5);
+   g.sphere(ux-16.5,base+9.8,uz+1.6,1.1,1.1,1.1,hex('#3a7bd5'),7,5);
+   for(const dz of[-1.7,1.7])g.box(ux+1,base+10.3,uz+dz,15,.42,.42,hex('#c8ced2')); // ladder rails
+   for(let k=0;k<8;k++)g.box(ux-5.5+k*1.9,base+10.3,uz,.4,.36,1.9,hex('#c8ced2'));
+   for(const wx of[-15.5,7.5])for(const dz of[-5.15,5.15])
+    g.tube(ux+wx,base+2.7,uz+dz,'z',[[-.8,2.7],[.8,2.7]],hex('#20262c'),12);
+   g.box(ux+13.8,base+5.6,uz,.5,3.4,4.6,hex('#8b9299'));};   // rear panel
+  truck(cx-38,cz-32);truck(cx-38,cz+2);
+  for(let i=0;i<6;i++)g.cone(cx-72,base,cz-44+i*15,1.7,4.2,hex('#e86a1c'),8); // cones
+  g.tube(cx+66,base+5,cz-34,'z',[[-13,5],[13,5]],hex('#c8ced2'),14);          // water tank
+  for(const dz of[-9,9])g.box(cx+66,base+1.6,cz-34+dz,4,1.8,2.4,conc2);
+  for(let i=0;i<7;i++){const lx=cx-78,lz=cz-60+i*20;          // apron lamps
+   g.box(lx,base+7,lz,.45,7,.45,hex('#4c5257'));
+   g.sphere(lx,base+14.6,lz,1.7,1.7,1.7,C.lamp,8,6);}
+  WORLD_COLLIDERS.push({x:hx,s:fs+10,r:42,top:base+43,label:'FIRE STATION!'});
+  WORLD_COLLIDERS.push({x:tx,s:fs-42,r:16,top:base+84,label:'HOSE TOWER!'});
+  WORLD_COLLIDERS.push({x:px,s:fs-40,r:17,top:base+16,label:'RESCUE HELICOPTER!'});
+ }
  // finish arch only. (The old green start gantry at s=180 sat 280 m in
  // front of the spawn and read as an unknown gate blocking the view.)
  const arch=(s,col)=>{const xc=riverX(s),dark=scalec(col,.62);
@@ -395,6 +524,8 @@ function propsGeo(){
    g.box(xc+x+8,176.5,-s-3.6,7.6,3.4,.8,(x/16)%2?hex('#20262c'):C.white);}
   for(let x=-100;x<=100;x+=25)g.sphere(xc+x,166,-s,2.2,2.2,2.2,C.lamp,7,5);};
  arch(FINISH_S,hex('#e8862a'));
+ for(const dx of[-120,120])WORLD_COLLIDERS.push(
+  {x:riverX(FINISH_S)+dx,s:FINISH_S,r:13,top:192,label:'FINISH PYLON!'});
  return g;
 }
 function cloudGeo(){
@@ -458,10 +589,48 @@ function ringGeo(r,supply=false){
   g.box(0,r-20,0,9,2.2,2.2,scalec(W,1.2));}
  return g;
 }
+// Fire helicopter (nose -Z): body, spinning main rotor, Bambi bucket on
+// a cable, falling-water cone and scoop splash ring.
+function heliMeshes(gl){
+ const red=hex('#c0271c'),cream=hex('#f0e6d4'),dark=hex('#2c3138'),
+  glass=hex('#1d303e'),steel=hex('#9aa2a8');
+ const b=new Geo();
+ b.sphere(0,0,0,5.6,3.4,11,red,12,7);
+ b.sphere(0,.7,-7.5,4.4,2.9,4.6,glass,10,6);
+ b.box(0,-.9,0,5.75,1.1,10.6,cream);
+ b.strut([0,1.2,9],[0,3.2,30],1.35,red,7);
+ b.box(0,6.2,31.5,.8,4.6,2.6,red);
+ b.box(.9,6.2,31.5,.3,6.8,1.1,dark);
+ b.box(.9,6.2,31.5,.3,1.1,6.8,dark);
+ b.box(0,3.9,-1,1.2,1.5,1.2,dark);                 // rotor mast
+ for(const dx of[-4.4,4.4]){
+  b.tube(dx,-5.4,0,'z',[[-9,.5],[9,.5]],steel,7);  // skids
+  b.strut([dx,-5.2,-5.5],[dx*.72,-2.6,-3.5],.42,steel,5);
+  b.strut([dx,-5.2,5.5],[dx*.72,-2.6,3.5],.42,steel,5);}
+ b.sphere(0,-3.4,-6,1.5,1.1,1.5,C.lamp,8,5);       // belly light
+ const r=new Geo();
+ r.box(0,0,0,15.5,.32,1.15,dark);
+ r.box(0,0,0,1.15,.32,15.5,dark);
+ r.sphere(0,.2,0,1.5,1,1.5,steel,8,5);
+ const bk=new Geo();
+ bk.tube(0,0,0,'y',[[-4.6,3.1],[-1.2,4.3],[1.6,4.9]],hex('#e86a1c'),12);
+ bk.tube(0,0,0,'y',[[1.6,4.9],[2.3,4.4]],hex('#8c3a10'),12);
+ for(const a of[0,2.1,4.2])
+  bk.strut([Math.cos(a)*4.4,1.8,Math.sin(a)*4.4],[0,7.5,0],.34,dark,4);
+ const cb=new Geo();cb.tube(0,0,0,'y',[[-1,.17],[0,.17]],dark,5);
+ const wc=new Geo();wc.tube(0,0,0,'y',[[-34,11],[-16,6.5],[0,2.6]],hex('#7fc4e8'),14);
+ const sp=new Geo();sp.ring(0,0,0,7,15,hex('#cfe8f2'),30);
+ return{body:b.build(gl),rotor:r.build(gl),bucket:bk.build(gl),
+  cable:cb.build(gl),water:wc.build(gl),splash:sp.build(gl)};
+}
 export function buildWorld(gl){
+ WORLD_COLLIDERS.length=0;
  const terrain=terrainGeo().build(gl),far=farGeo().build(gl),water=waterGeo().build(gl),
   props=propsGeo().build(gl),clouds=cloudGeo().build(gl);
- const forest=forestGeo().map((g,i)=>({s:-500+i*1800+900,mesh:g.build(gl)}));
+ const detail=detailGeo().map((g,i)=>({s:-500+i*1800+900,mesh:g.build(gl)}));
+ const forest=new Forest(gl,generateCanyonTrees(),
+  t=>Math.floor((t.s+500)/500),
+  k=>[riverX(k*500-250),k*500-250]);
  const bridges=BRIDGES.map(b=>{const r=bridgeGeo(b.s,b.scale);
   return{mesh:r.g.build(gl),lamps:r.lamps.build(gl)};});
  const supply=SUPPLY.map(sp=>ringGeo(sp.r,true).build(gl));
@@ -476,7 +645,7 @@ export function buildWorld(gl){
   fl.sphere(fx+dx,193,-FINISH_S,4.6,4.6,4.6,W,10,7);}
  for(let x=-90;x<=90;x+=30)fl.sphere(fx+x,8,-FINISH_S-16,2.4,2.4,2.4,W,8,5);
  const finishLamps=fl.build(gl);
- return{terrain,far,water,forest,props,clouds,bridges,gates,supply,finishLamps};
+ return{terrain,far,water,forest,detail,props,clouds,bridges,gates,supply,finishLamps,heli:heliMeshes(gl)};
 }
 export const ENVS={
  day:{skyA:hex('#3d74b8'),skyB:hex('#c8dde9'),fog:hex('#a9c4d8'),fogD:0.00021,amb:.40,
